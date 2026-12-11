@@ -1,0 +1,453 @@
+// Package webdav 实现 vfs.FS 的 WebDAV 后端，针对 123 网盘实测行为：
+// - PROPFIND 支持 Depth: infinity（Walk 可单次拉全树，仍按单层逐层实现以兼容其他服务器）
+// - GET 返回 302 重定向到 CDN 签名 URL（http.Client 默认跟随）
+// - PUT 后 ETag 稳定，可作为保存校验依据
+package webdav
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/wangs/cloudFile/vfs"
+)
+
+// Config WebDAV 连接配置。
+type Config struct {
+	BaseURL string // 如 https://webdav.123pan.cn/webdav
+	Username string
+	Password string
+	Timeout time.Duration // 单请求超时
+}
+
+// FS WebDAV 后端。
+type FS struct {
+	cfg  Config
+	http *http.Client
+}
+
+func New(cfg Config) *FS {
+	timeout := cfg.Timeout
+	if timeout == 0 {
+		timeout = 30 * time.Second
+	}
+	return &FS{
+		cfg: cfg,
+		http: &http.Client{
+			Timeout: timeout,
+			// GET 的 302 签名 URL 必须跟随；非 GET 的重定向不自动处理
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return fmt.Errorf("webdav: too many redirects")
+				}
+				return nil
+			},
+		},
+	}
+}
+
+func (f *FS) url(path string) string {
+	p := strings.Trim(path, "/")
+	u := strings.TrimSuffix(f.cfg.BaseURL, "/")
+	if p == "" || p == "." {
+		return u + "/"
+	}
+	return u + "/" + p
+}
+
+func (f *FS) newReq(ctx context.Context, method, url string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(f.cfg.Username, f.cfg.Password)
+	return req, nil
+}
+
+// do 执行请求；WebDAV 错误响应（207 内的 403/404 status 或非 2xx）转为 error。
+func (f *FS) do(ctx context.Context, method, path string, depth string, body io.Reader, contentType string) (*http.Response, error) {
+	req, err := f.newReq(ctx, method, f.url(path), body)
+	if err != nil {
+		return nil, err
+	}
+	if depth != "" {
+		req.Header.Set("Depth", depth)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := f.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if method == "PROPFIND" {
+		if resp.StatusCode != 207 {
+			resp.Body.Close()
+			return nil, f.statusErr(method, path, resp.StatusCode)
+		}
+		return resp, nil
+	}
+	if resp.StatusCode >= 400 {
+		resp.Body.Close()
+		return nil, f.statusErr(method, path, resp.StatusCode)
+	}
+	return resp, nil
+}
+
+func (f *FS) statusErr(method, path string, code int) error {
+	switch code {
+	case http.StatusNotFound:
+		return vfs.ErrNotExist
+	case http.StatusConflict:
+		return vfs.ErrNotExist // 父目录不存在，123 盘返回 409
+	}
+	return fmt.Errorf("webdav: %s %s -> HTTP %d", method, path, code)
+}
+
+// propfind 解析 multistatus 响应。keepSelf=false 时剔除基准路径自身（Depth:1 列目录用）；
+// Stat（Depth:0 对文件）响应 href 即目标自身，需以父目录为基准并 keepSelf=true。
+func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([]vfs.Info, error) {
+	body := `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/><d:getetag/></d:prop></d:propfind>`
+	resp, err := f.do(ctx, "PROPFIND", path, depth, strings.NewReader(body), "application/xml")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var ms struct {
+		Responses []struct {
+			Href string `xml:"href"`
+			Propstat []struct {
+				Prop struct {
+					DisplayName string `xml:"displayname"`
+					GetContentLength int64 `xml:"getcontentlength"`
+					GetLastModified string `xml:"getlastmodified"`
+					ResourceType struct {
+						Collection *struct{} `xml:"collection"`
+					} `xml:"resourcetype"`
+					GetETag string `xml:"getetag"`
+				} `xml:"prop"`
+				Status string `xml:"status"`
+			} `xml:"propstat"`
+		} `xml:"response"`
+	}
+	if err := xml.NewDecoder(resp.Body).Decode(&ms); err != nil {
+		return nil, fmt.Errorf("webdav: 解析 PROPFIND 响应: %w", err)
+	}
+	// Depth:0 响应 href 是目标自身；Depth:1 第一个 href 是目录自身。
+	// 基准取请求路径自身（去尾斜杠），DirSelf 控制 rel 为空（仅 Depth:0 目录）时是否保留。
+	base := strings.TrimSuffix(f.url(path), "/")
+	// href 是服务器路径（/webdav/xxx），base 是完整 URL；统一剥 scheme://host 再比
+	basePath := base
+	if u, err := url.Parse(base); err == nil && u.Scheme != "" {
+		basePath = u.Path
+	}
+	var out []vfs.Info
+	for _, r := range ms.Responses {
+		// 自身判定用原始 href 解码值，避免相对路径推导的边界问题
+		decHref, err := url.PathUnescape(r.Href)
+		if err != nil {
+			decHref = r.Href
+		}
+		decHref = strings.TrimSuffix(decHref, "/")
+		info, ok := parseHref(r.Href, r.Propstat, parentOf(base))
+		if !ok {
+			continue
+		}
+		if keepSelf || decHref != basePath {
+			out = append(out, info)
+		}
+	}
+	return out, nil
+}
+
+// parentOf 返回 URL 路径的父路径（去尾斜杠后取上一段）。
+func parentOf(u string) string {
+	u = strings.TrimSuffix(u, "/")
+	if i := strings.LastIndex(u, "/"); i >= 0 {
+		return u[:i]
+	}
+	return u
+}
+
+// parseHref 把 href + propstat 转成 Info。只有 status 200 的 propstat 里的字段才有效。
+// basePath 是父目录 URL 去尾斜杠；rel 可为空（目标自身）。
+func parseHref(href string, propstats []struct {
+	Prop struct {
+		DisplayName string `xml:"displayname"`
+		GetContentLength int64 `xml:"getcontentlength"`
+		GetLastModified string `xml:"getlastmodified"`
+		ResourceType struct {
+			Collection *struct{} `xml:"collection"`
+		} `xml:"resourcetype"`
+		GetETag string `xml:"getetag"`
+	} `xml:"prop"`
+	Status string `xml:"status"`
+}, basePath string) (vfs.Info, bool) {
+	// href 可能是 URL 编码的绝对路径
+	dec, err := url.PathUnescape(href)
+	if err != nil {
+		dec = href
+	}
+	isDir := false
+	var size int64
+	var modTime time.Time
+	var etag string
+	found := false
+	for _, ps := range propstats {
+		if !strings.Contains(ps.Status, "200") {
+			continue
+		}
+		if ps.Prop.ResourceType.Collection != nil {
+			isDir = true
+		}
+		size = ps.Prop.GetContentLength
+		etag = strings.Trim(ps.Prop.GetETag, `"`)
+		if ps.Prop.GetLastModified != "" {
+			modTime, _ = http.ParseTime(ps.Prop.GetLastModified)
+		}
+		found = true
+	}
+	if !found {
+		return vfs.Info{}, false
+	}
+	// 剥掉 scheme://host，取路径部分再相对 basePath
+	decPath := dec
+	if u, err := url.Parse(dec); err == nil && u.Scheme != "" {
+		decPath = u.Path
+	}
+	basePathOnly := basePath
+	if u, err := url.Parse(basePath); err == nil && u.Scheme != "" {
+		basePathOnly = u.Path
+	}
+	rel := strings.TrimSuffix(decPath, "/")
+	rel = strings.TrimPrefix(rel, strings.TrimSuffix(basePathOnly, "/"))
+	rel = strings.TrimPrefix(rel, "/")
+	name := rel
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		name = rel[i+1:]
+	}
+	return vfs.Info{
+		Path: rel, Name: name, Size: size, IsDir: isDir, ModTime: modTime, ETag: etag,
+	}, true
+}
+
+func (f *FS) Stat(ctx context.Context, path string) (*vfs.Info, error) {
+	if path == "." || path == "" || path == "/" {
+		// 根：Depth 0 的响应只含根自身，parseHref 会把它当"目录自身"剔除，
+		// 故根的 Stat 直接构造（123 盘根 displayname 固定，无大小/ETag 概念）
+		return &vfs.Info{Path: ".", Name: "", IsDir: true}, nil
+	}
+	items, err := f.propfind(ctx, path, "0", true)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, vfs.ErrNotExist
+	}
+	info := items[0]
+	if info.Path == "" {
+		// Depth:0 对文件/目录的响应 href 即自身，Path 相对父目录为空
+		info.Path = path
+		info.Name = path
+		if i := strings.LastIndex(path, "/"); i >= 0 {
+			info.Name = path[i+1:]
+		}
+	}
+	return &info, nil
+}
+
+func (f *FS) List(ctx context.Context, path string) ([]vfs.Info, error) {
+	if path == "." || path == "" {
+		path = ""
+	}
+	items, err := f.propfind(ctx, path, "1", false)
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (f *FS) Walk(ctx context.Context, root string, fn func(vfs.Info) error) error {
+	// 123 盘支持 Depth: infinity，优先尝试；其他服务器返回 400/403 时回退逐层遍历
+	items, err := f.propfind(ctx, root, "infinity", false)
+	if err != nil {
+		return f.walkShallow(ctx, root, fn)
+	}
+	for _, it := range items {
+		if err := fn(it); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *FS) walkShallow(ctx context.Context, root string, fn func(vfs.Info) error) error {
+	items, err := f.List(ctx, root)
+	if err != nil {
+		return err
+	}
+	for _, it := range items {
+		if err := fn(it); err != nil {
+			return err
+		}
+		if it.IsDir {
+			if err := f.walkShallow(ctx, it.Path, fn); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (f *FS) Open(ctx context.Context, path string) (io.ReadCloser, error) {
+	resp, err := f.do(ctx, "GET", path, "", nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// resolveConflict 检查目标是否存在，按策略返回：ok=false 表示跳过。
+func (f *FS) resolveConflict(ctx context.Context, path string, conflict vfs.Conflict) (newPath string, ok bool, err error) {
+	_, statErr := f.Stat(ctx, path)
+	if statErr == nil {
+		// 已存在
+		switch conflict {
+		case vfs.ConflictOverwrite:
+			return path, true, nil
+		case vfs.ConflictSkip:
+			return path, false, nil
+		case vfs.ConflictRename:
+			np, err := f.uniquePath(ctx, path)
+			return np, err == nil, err
+		default: // fail
+			return path, false, vfs.ErrExist
+		}
+	}
+	if statErr != vfs.ErrNotExist {
+		return path, false, statErr
+	}
+	return path, true, nil
+}
+
+// uniquePath 生成 name(1).ext、name(2).ext……第一个不存在的路径。
+func (f *FS) uniquePath(ctx context.Context, path string) (string, error) {
+	i := strings.LastIndex(path, "/")
+	dir, name := "", path
+	if i >= 0 {
+		dir, name = path[:i+1], path[i+1:]
+	}
+	ext := ""
+	base := name
+	if j := strings.LastIndex(name, "."); j > 0 {
+		ext, base = name[j:], name[:j]
+	}
+	for n := 1; n < 1000; n++ {
+		candidate := fmt.Sprintf("%s%s(%d)%s", dir, base, n, ext)
+		_, err := f.Stat(ctx, candidate)
+		if err == vfs.ErrNotExist {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("webdav: 无法为 %s 生成不冲突的名称", path)
+}
+
+func (f *FS) Put(ctx context.Context, path string, r io.Reader, size int64, conflict vfs.Conflict) (*vfs.Info, error) {
+	if path == "." || path == "" {
+		return nil, fmt.Errorf("webdav: 非法目标路径 %q", path)
+	}
+	finalPath, ok, err := f.resolveConflict(ctx, path, conflict)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil // skip
+	}
+	req, err := f.newReq(ctx, "PUT", f.url(finalPath), r)
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = size
+	resp, err := f.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, f.statusErr("PUT", finalPath, resp.StatusCode)
+	}
+	info, err := f.Stat(ctx, finalPath)
+	if err != nil {
+		return nil, fmt.Errorf("webdav: 上传后校验失败 %s: %w", finalPath, err)
+	}
+	if info.Size != size {
+		return nil, fmt.Errorf("webdav: 上传校验大小不一致 %s: 本地 %d, 云端 %d", finalPath, size, info.Size)
+	}
+	return info, nil
+}
+
+func (f *FS) MkdirAll(ctx context.Context, path string) error {
+	if path == "." || path == "" || path == "/" {
+		return nil
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	cur := ""
+	for _, p := range parts {
+		cur = cur + "/" + p
+		_, err := f.Stat(ctx, strings.TrimPrefix(cur, "/"))
+		if err == nil {
+			continue
+		}
+		if err != vfs.ErrNotExist {
+			return err
+		}
+		resp, err := f.do(ctx, "MKCOL", strings.TrimPrefix(cur, "/"), "", nil, "")
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+	}
+	return nil
+}
+
+func (f *FS) Rename(ctx context.Context, oldPath, newPath string) error {
+	if _, err := f.Stat(ctx, oldPath); err != nil {
+		return err
+	}
+	if _, err := f.Stat(ctx, newPath); err == nil {
+		return vfs.ErrExist
+	}
+	req, err := f.newReq(ctx, "MOVE", f.url(oldPath), nil)
+	if err != nil {
+		return err
+	}
+	dst, _ := url.Parse(f.url(newPath))
+	req.Header.Set("Destination", dst.String())
+	req.Header.Set("Overwrite", "F")
+	resp, err := f.http.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return f.statusErr("MOVE", oldPath, resp.StatusCode)
+	}
+	return nil
+}
+
+func (f *FS) Delete(ctx context.Context, path string) error {
+	resp, err := f.do(ctx, "DELETE", path, "", nil, "")
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
