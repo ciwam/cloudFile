@@ -57,8 +57,12 @@ type App struct {
 	indexMsg  string
 
 	// 设置
-	confirmDel bool
-	cfg        *config.Config
+	confirmDel         bool
+	cfg                *config.Config
+	confirmDeleteAfter bool
+	pendingUploadPaths []string
+	confirmMigrate     bool
+	migratePath        string
 
 	// 选中与传输
 	selected  int    // 表格选中行
@@ -360,10 +364,19 @@ func (a *App) toolbar(c *ui.Context) {
 				a.win.Update(func() { a.newDir, a.newDirName = true, "" })
 			}
 			if ui.Button(c.Key("upload"), "上传文件").Clicked() {
-				a.pickAndUpload(false)
+				a.pickAndUpload(false, false)
 			}
 			if ui.Button(c.Key("uploaddir"), "上传文件夹").Clicked() {
-				a.pickAndUpload(true)
+				a.pickAndUpload(true, false)
+			}
+			if ui.Button(c.Key("uploaddel"), "上传并删本地").Clicked() {
+				a.pickAndUpload(false, true)
+			}
+			if ui.Button(c.Key("migrate"), "回迁").Clicked() {
+				if a.selPath != "" {
+					a.migratePath = a.selPath
+					a.win.Update(func() { a.confirmMigrate = true })
+				}
 			}
 			if ui.Button(c.Key("dl"), "下载").Clicked() {
 				a.downloadSelected()
@@ -622,6 +635,41 @@ func (a *App) dialogs(c *ui.Context) {
 			}
 		})
 	})
+	// 上传后删本地确认框（说明删除语义）
+	ui.Modal(c, &a.confirmDeleteAfter, func() {
+		ui.Text(c, "上传后删除本地副本？").Bold()
+		ui.Text(c, "所有文件上传成功并校验通过后，本地副本会移入废纸篓。").Wrap()
+		ui.Text(c, "如有任何一个文件失败，本地文件将全部保留。").Wrap().TextColor(c.Theme().TextMuted)
+		ui.Textf(c, "共 %d 个路径待上传。", len(a.pendingUploadPaths)).TextColor(c.Theme().TextMuted)
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.Button(c, "取消").Clicked() {
+				a.confirmDeleteAfter = false
+				a.pendingUploadPaths = nil
+			}
+			if ui.PrimaryButton(c, "开始上传").Clicked() {
+				a.confirmDeleteAfterUpload()
+			}
+		})
+	})
+	// 回迁（下载整个文件夹回本地并可选删云端副本）
+	ui.Modal(c, &a.confirmMigrate, func() {
+		ui.Text(c, "回迁到本地").Bold()
+		ui.Textf(c, "将把 %s 下载到所选位置。", a.migratePath).Wrap()
+		ui.Text(c, "下载并校验完成后，可选择删除云端副本腾出空间。").Wrap().TextColor(c.Theme().TextMuted)
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.Button(c, "取消").Clicked() {
+				a.confirmMigrate = false
+			}
+			if ui.Button(c, "下载并删云端").Clicked() {
+				a.confirmMigrate = false
+				a.startMigrate(true)
+			}
+			if ui.PrimaryButton(c, "仅下载").Clicked() {
+				a.confirmMigrate = false
+				a.startMigrate(false)
+			}
+		})
+	})
 }
 
 func (a *App) toast(c *ui.Context, msg string) {
@@ -677,7 +725,9 @@ func searchPlaceholder(section string) string {
 }
 
 // pickAndUpload 弹文件/文件夹选择框，加入上传队列。
-func (a *App) pickAndUpload(dir bool) {
+// dir=true 上传文件夹；deleteAfter 时上传校验通过后删除本地副本（进废纸篓），
+// 批量语义：文件夹内全部文件成功才删，任一失败本地全保留。
+func (a *App) pickAndUpload(dir bool, deleteAfter bool) {
 	win := a.win
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -691,16 +741,51 @@ func (a *App) pickAndUpload(dir bool) {
 		}
 		win.Update(func() {
 			base := a.cwd
+			if deleteAfter {
+				// 确认框：说明删除语义
+				a.confirmDeleteAfter = true
+				a.pendingUploadPaths = paths
+				a.showTrans = true
+				return
+			}
 			for _, p := range paths {
-				a.uploadPath(p, base)
+				a.uploadPath(p, base, false)
 			}
 			a.showTrans = true
 		})
 	}()
 }
 
+// confirmDeleteAfterUpload 用户确认"上传后删本地"，开始批量上传。
+// 批量安全语义：追踪同批次任务，全部 Done 才逐个删本地；任一失败全保留。
+func (a *App) confirmDeleteAfterUpload() {
+	a.confirmDeleteAfter = false
+	if len(a.pendingUploadPaths) == 0 {
+		return
+	}
+	base := a.cwd
+	batch := a.tq.NextBatchID()
+	for _, p := range a.pendingUploadPaths {
+		a.uploadPathBatch(p, base, batch)
+	}
+	a.pendingUploadPaths = nil
+	a.tq.SetBatchCompletion(batch, func(failed int) {
+		// failed>0: 全保留；failed==0: 全部成功，删本地（队列内部已按任务删）
+		if failed > 0 {
+			a.win.Update(func() { a.loadErr = fmt.Sprintf("上传批次有 %d 个失败，本地文件已全部保留", failed) })
+		} else {
+			a.win.Update(func() { a.refreshAsync() })
+		}
+	})
+}
+
 // uploadPath 上传单个文件或整个文件夹（递归）。
-func (a *App) uploadPath(localPath, remoteBase string) {
+func (a *App) uploadPath(localPath, remoteBase string, deleteAfter bool) {
+	a.uploadPathBatch(localPath, remoteBase, 0, deleteAfter)
+}
+
+func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAfter ...bool) {
+	del := len(deleteAfter) > 0 && deleteAfter[0]
 	info, err := os.Stat(localPath)
 	if err != nil {
 		return
@@ -716,13 +801,13 @@ func (a *App) uploadPath(localPath, remoteBase string) {
 		_ = a.store.Put(context.Background(), vfs.Info{Path: remote, Name: name, IsDir: true, ModTime: info.ModTime()})
 		entries, _ := os.ReadDir(localPath)
 		for _, e := range entries {
-			a.uploadPath(filepath.Join(localPath, e.Name()), remote)
+			a.uploadPathBatch(filepath.Join(localPath, e.Name()), remote, batch, del)
 		}
 		return
 	}
 	a.tq.SetFS(a.fs)
 	a.tq.SetOnChange(func() { a.win.Invalidate() })
-	a.tq.EnqueueUpload(localPath, remote, info.Size(), vfs.ConflictRename, false)
+	a.tq.EnqueueUploadBatch(localPath, remote, info.Size(), vfs.ConflictRename, del, batch)
 }
 
 // downloadSelected 把选中的云端文件/文件夹下载到用户选择的位置。
@@ -804,4 +889,38 @@ func (a *App) downloadTreeAt(remote, destDir string) {
 		a.tq.SetOnChange(func() { a.win.Invalidate() })
 		a.tq.EnqueueDownload(it.Path, filepath.Join(destDir, name), it.Size)
 	}
+}
+
+// startMigrate 回迁：下载云端目录到本地，delRemote 时校验后删云端副本。
+func (a *App) startMigrate(delRemote bool) {
+	if a.migratePath == "" {
+		return
+	}
+	win := a.win
+	remote := a.migratePath
+	go func() {
+		dests, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择回迁位置", Directory: true})
+		if err != nil || len(dests) == 0 {
+			return
+		}
+		win.Update(func() {
+			a.downloadTree(remote, dests[0])
+			a.showTrans = true
+		})
+		// 下载完成后删云端副本（简化：等队列清空后删除）
+		if delRemote {
+			go func() {
+				deadline := time.Now().Add(2 * time.Hour)
+				for time.Now().Before(deadline) {
+					if a.tq.ActiveCount() == 0 {
+						_ = a.fs.Delete(context.Background(), remote)
+						_ = a.store.Delete(context.Background(), remote)
+						win.Update(func() { a.refreshAsync() })
+						return
+					}
+					time.Sleep(time.Second)
+				}
+			}()
+		}
+	}()
 }

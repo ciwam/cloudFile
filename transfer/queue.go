@@ -37,17 +37,21 @@ type Task struct {
 	State       State
 	Err         string
 	Cancel      context.CancelFunc
-	DeleteAfter bool // 上传成功后删本地副本
+	DeleteAfter bool // 上传成功后删本地副本（批次模式下由批次统一调度）
+	Batch       int  // 所属批次 ID，0 表示无批次
 	StartedAt   time.Time
 }
 
 // Queue 传输队列。
 type Queue struct {
-	mu       sync.Mutex
-	tasks    []*Task
-	nextID   int
-	fs       vfs.FS
-	onChange func() // 主线程通知（由 app 层设置，已用 win.Update 包装）
+	mu        sync.Mutex
+	tasks     []*Task
+	nextID    int
+	nextBatch int
+	fs        vfs.FS
+	onChange  func() // 主线程通知（由 app 层设置，已用 win.Update 包装）
+	batchDone map[int]func(failed int)
+	batchSeen map[int]int
 }
 
 func NewQueue() *Queue { return &Queue{} }
@@ -91,15 +95,131 @@ func (q *Queue) ActiveCount() int {
 
 // EnqueueUpload 添加上传任务（并发执行由 goroutine 直接跑，队列只记录状态）。
 func (q *Queue) EnqueueUpload(local, remote string, size int64, conflict vfs.Conflict, deleteAfter bool) *Task {
+	return q.EnqueueUploadBatch(local, remote, size, conflict, deleteAfter, 0)
+}
+
+// NextBatchID 分配一个新批次 ID（后续任务用它登记）。
+func (q *Queue) NextBatchID() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.nextBatch++
+	b := q.nextBatch
+	if q.batchSeen == nil {
+		q.batchSeen = map[int]int{}
+	}
+	q.batchSeen[b] = 0
+	return b
+}
+
+// EnqueueUploadBatch 添加批次上传任务。批次内全部成功才删各任务本地副本；
+// 任一失败，全批保留（DeleteAfter 语义的批量安全）。
+func (q *Queue) EnqueueUploadBatch(local, remote string, size int64, conflict vfs.Conflict, deleteAfter bool, batch int) *Task {
 	q.mu.Lock()
 	q.nextID++
-	t := &Task{ID: q.nextID, Kind: "upload", Local: local, Remote: remote, Size: size, State: StatePending, DeleteAfter: deleteAfter}
+	t := &Task{ID: q.nextID, Kind: "upload", Local: local, Remote: remote, Size: size, State: StatePending, DeleteAfter: deleteAfter, Batch: batch}
 	q.tasks = append(q.tasks, t)
+	if batch > 0 && q.batchSeen != nil {
+		q.batchSeen[batch]++
+	}
 	q.mu.Unlock()
 
-	go q.runUpload(t, conflict)
+	go func() {
+		q.runUpload(t, conflict)
+		if batch > 0 {
+			q.checkBatch(batch)
+		}
+	}()
 	q.notify()
 	return t
+}
+
+// SetBatchCompletion 注册批次完成回调（failed=失败数）。
+func (q *Queue) SetBatchCompletion(batch int, fn func(failed int)) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.batchDone == nil {
+		q.batchDone = map[int]func(failed int){}
+	}
+	q.batchDone[batch] = fn
+	// 批次可能已经全部结束
+	if seen := q.batchSeen[batch]; seen > 0 {
+		failed := 0
+		finished := 0
+		for _, t := range q.tasks {
+			if t.Batch == batch {
+				switch t.State {
+				case StateDone:
+					finished++
+				case StateFailed, StateCanceled:
+					failed++
+					finished++
+				}
+			}
+		}
+		if finished == seen {
+			delete(q.batchDone, batch)
+			fn(failed)
+		}
+	}
+}
+
+// checkBatch 批次内全部到终态时触发回调。全成功时逐个删本地副本。
+func (q *Queue) checkBatch(batch int) {
+	q.mu.Lock()
+	var fn func(int)
+	failed := 0
+	finished := 0
+	total := q.batchSeen[batch]
+	for _, t := range q.tasks {
+		if t.Batch != batch {
+			continue
+		}
+		switch t.State {
+		case StateDone:
+			finished++
+		case StateFailed, StateCanceled:
+			failed++
+			finished++
+		}
+	}
+	if total > 0 && finished == total {
+		fn = q.batchDone[batch]
+		delete(q.batchDone, batch)
+		if failed == 0 {
+			// 全部成功：删各任务本地副本（不阻塞批次回调）
+			for _, t := range q.tasks {
+				if t.Batch == batch && t.DeleteAfter {
+					go q.trashWithRetry(t)
+				}
+			}
+		}
+	}
+	q.mu.Unlock()
+	if fn != nil {
+		fn(failed)
+	}
+}
+
+// trashWithRetry 删本地副本，确认消失为止（Finder 异步）。
+func (q *Queue) trashWithRetry(t *Task) {
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(t.Local); os.IsNotExist(err) {
+			return
+		}
+		if err := trashLocal(t.Local); err == nil {
+			for i := 0; i < 20; i++ {
+				time.Sleep(500 * time.Millisecond)
+				if _, err := os.Stat(t.Local); os.IsNotExist(err) {
+					return
+				}
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "[transfer] trash %s: %v\n", t.Local, err)
+		}
+		time.Sleep(time.Second)
+	}
+	q.setTask(t.ID, func(t2 *Task) { t2.Err = "上传成功但删除本地失败" })
 }
 
 // EnqueueDownload 添加下载任务。
@@ -167,29 +287,10 @@ func (q *Queue) runUpload(t *Task, conflict vfs.Conflict) {
 		t2.State = StateDone
 		t2.Done = t2.Size
 	})
-	if t.DeleteAfter {
-		// 废纸篓删除在任务标记完成后台执行，允许有延迟
-		go func() {
-			deadline := time.Now().Add(60 * time.Second)
-			for time.Now().Before(deadline) {
-				if _, err := os.Stat(t.Local); os.IsNotExist(err) {
-					return
-				}
-				if err := trashLocal(t.Local); err == nil {
-					// rename/osascript 提交成功；Finder 路径实际移动是异步的，轮询确认
-					for i := 0; i < 20; i++ {
-						time.Sleep(500 * time.Millisecond)
-						if _, err := os.Stat(t.Local); os.IsNotExist(err) {
-							return
-						}
-					}
-				} else {
-					fmt.Fprintf(os.Stderr, "[transfer] trash %s: %v\n", t.Local, err)
-				}
-				time.Sleep(time.Second)
-			}
-			q.setTask(t.ID, func(t2 *Task) { t2.Err = "上传成功但删除本地失败" })
-		}()
+	// 删除本地副本由批次（checkBatch）统一调度：批次全成功才删，
+	// 单任务 DeleteAfter 在批次外（batch==0）时此处直接删
+	if t.DeleteAfter && t.Batch == 0 {
+		go q.trashWithRetry(t)
 	}
 }
 
