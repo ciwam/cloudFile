@@ -14,6 +14,8 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/wangs/cloudFile/cache"
+	"github.com/wangs/cloudFile/config"
+	"github.com/wangs/cloudFile/temp"
 	"github.com/wangs/cloudFile/transfer"
 	"github.com/wangs/cloudFile/vfs"
 )
@@ -56,6 +58,7 @@ type App struct {
 
 	// 设置
 	confirmDel bool
+	cfg        *config.Config
 
 	// 选中与传输
 	selected  int    // 表格选中行
@@ -72,6 +75,14 @@ func New(fs vfs.FS, store *cache.Store) *App {
 
 func Run(fs vfs.FS, store *cache.Store) error {
 	a := New(fs, store)
+	cfg, err := config.Load()
+	if err != nil {
+		logf("配置加载失败（用默认值）: %v", err)
+		cfg = config.Default()
+	}
+	a.cfg = cfg
+	temp.Cleanup(cfg.TempFileDays) // 启动时清崩溃残留与过期临时文件
+	defer temp.CleanupAll()        // 退出清空
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:   "cloudFile",
@@ -481,9 +492,64 @@ func (a *App) fileTable(c *ui.Context) {
 			a.selPath = a.entries[sel].Path
 		}
 	}
-	if submitted && sel >= 0 && sel < n && a.entries[sel].IsDir {
-		a.navigateTo(a.entries[sel].Path)
+	if submitted && sel >= 0 && sel < n {
+		e := a.entries[sel]
+		if e.IsDir {
+			a.navigateTo(e.Path)
+		} else if a.section == "cloud" {
+			a.openRemoteFile(e)
+		} else {
+			a.openLocalFile(e.Path)
+		}
 	}
+}
+
+// openRemoteFile 云端文件下载到临时目录后用系统默认应用打开。
+func (a *App) openRemoteFile(e vfs.Info) {
+	win := a.win
+	go func() {
+		local, err := temp.Prepare(e.Size)
+		if err != nil {
+			win.Update(func() { a.loadErr = "无法打开: " + err.Error() })
+			return
+		}
+		// 下载到临时文件
+		t := a.tq.EnqueueDownload(e.Path, local, e.Size)
+		deadline := time.Now().Add(10 * time.Minute)
+		for time.Now().Before(deadline) {
+			state := ""
+			for _, tk := range a.tq.Tasks() {
+				if tk.ID == t.ID {
+					state = string(tk.State)
+				}
+			}
+			if state == string(transfer.StateDone) || state == string(transfer.StateFailed) || state == string(transfer.StateCanceled) {
+				break
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		ok := false
+		for _, tk := range a.tq.Tasks() {
+			if tk.ID == t.ID && tk.State == transfer.StateDone {
+				ok = true
+			}
+		}
+		if ok {
+			a.openLocalPath(local)
+		} else {
+			os.Remove(local)
+			win.Update(func() { a.loadErr = "下载失败: " + e.Name })
+		}
+	}()
+}
+
+// openLocalPath 用系统默认应用打开本地文件。
+func (a *App) openLocalPath(path string) {
+	mygo.Shell.OpenPath(path)
+}
+
+func (a *App) openLocalFile(vpath string) {
+	a.openLocalPath(localPath(vpath))
 }
 
 func (a *App) resultTable(c *ui.Context) {

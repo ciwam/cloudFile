@@ -1,4 +1,4 @@
-// cloudfile 主程序。
+// cloudfile 主程序。凭据优先 Keychain，首次运行从 .env.local 导入。
 package main
 
 import (
@@ -7,34 +7,59 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/egoist/mygo"
+
 	"github.com/wangs/cloudFile/app"
 	"github.com/wangs/cloudFile/cache"
+	"github.com/wangs/cloudFile/config"
 	"github.com/wangs/cloudFile/webdav"
 )
 
 func main() {
-	loadEnv(".env.local")
-	base := os.Getenv("WEBDAV_123_URL")
-	user := os.Getenv("WEBDAV_123_USERNAME")
-	pwd := os.Getenv("WEBDAV_123_PASSWORD")
-	if base == "" || user == "" || pwd == "" {
-		fmt.Fprintln(os.Stderr, "缺少 .env.local 配置（WEBDAV_123_URL/USERNAME/PASSWORD）")
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "配置加载失败:", err)
 		os.Exit(1)
 	}
 
-	cachePath := cachePath()
-	store, err := cache.Open(cachePath)
+	pwd, pwdErr := config.LoadPassword()
+	if pwdErr != nil {
+		// 首次运行：从 .env.local 导入并写入 Keychain
+		loadEnv(".env.local")
+		envUser := os.Getenv("WEBDAV_123_USERNAME")
+		envPwd := os.Getenv("WEBDAV_123_PASSWORD")
+		if envUser != "" && envPwd != "" {
+			cfg.Username = envUser
+			if envURL := os.Getenv("WEBDAV_123_URL"); envURL != "" {
+				cfg.Server = envURL
+			}
+			pwd = envPwd
+			if err := config.SavePassword(pwd); err != nil {
+				fmt.Fprintln(os.Stderr, "密码写入 Keychain 失败（本次会话用内存值）:", err)
+			}
+			_ = cfg.Save()
+			pwdErr = nil
+		}
+	}
+	if cfg.Username == "" || pwd == "" {
+		fmt.Fprintln(os.Stderr, "缺少凭据：请配置 .env.local（WEBDAV_123_URL/USERNAME/PASSWORD）后重启，应用会导入 Keychain")
+		os.Exit(1)
+	}
+	_ = pwdErr
+
+	store, err := cache.Open(cachePath())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "打开缓存失败:", err)
 		os.Exit(1)
 	}
 	defer store.Close()
 
-	fs := webdav.New(webdav.Config{BaseURL: base, Username: user, Password: pwd})
+	fs := webdav.New(webdav.Config{BaseURL: cfg.Server, Username: cfg.Username, Password: pwd})
 	if err := app.Run(fs, store); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	_ = mygo.App
 }
 
 func cachePath() string {
