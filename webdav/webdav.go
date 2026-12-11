@@ -154,7 +154,7 @@ func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([
 			decHref = r.Href
 		}
 		decHref = strings.TrimSuffix(decHref, "/")
-		info, ok := parseHref(r.Href, r.Propstat, parentOf(base))
+		info, ok := parseHref(r.Href, r.Propstat, basePath)
 		if !ok {
 			continue
 		}
@@ -165,17 +165,9 @@ func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([
 	return out, nil
 }
 
-// parentOf 返回 URL 路径的父路径（去尾斜杠后取上一段）。
-func parentOf(u string) string {
-	u = strings.TrimSuffix(u, "/")
-	if i := strings.LastIndex(u, "/"); i >= 0 {
-		return u[:i]
-	}
-	return u
-}
-
 // parseHref 把 href + propstat 转成 Info。只有 status 200 的 propstat 里的字段才有效。
-// basePath 是父目录 URL 去尾斜杠；rel 可为空（目标自身）。
+// basePath 是请求路径 URL 去尾斜杠；相对它推导 vpath。
+// Depth:0 时响应 href 即目标自身，rel 会推导为目录名——由调用方（Stat）处理。
 func parseHref(href string, propstats []struct {
 	Prop struct {
 		DisplayName string `xml:"displayname"`
@@ -250,13 +242,11 @@ func (f *FS) Stat(ctx context.Context, path string) (*vfs.Info, error) {
 		return nil, vfs.ErrNotExist
 	}
 	info := items[0]
-	if info.Path == "" {
-		// Depth:0 对文件/目录的响应 href 即自身，Path 相对父目录为空
-		info.Path = path
-		info.Name = path
-		if i := strings.LastIndex(path, "/"); i >= 0 {
-			info.Name = path[i+1:]
-		}
+	// Depth:0 以自身路径为基准，rel 推导出的 Name 即目标名；Path 统一修正为请求的 vpath
+	info.Path = path
+	info.Name = path
+	if i := strings.LastIndex(path, "/"); i >= 0 {
+		info.Name = path[i+1:]
 	}
 	return &info, nil
 }

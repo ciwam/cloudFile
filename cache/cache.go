@@ -1,0 +1,280 @@
+// Package cache 实现云端目录的本地 SQLite 缓存：全量索引、写穿更新、
+// 进目录单层校验。缓存只是加速层，以云端为准。
+package cache
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/wangs/cloudFile/vfs"
+)
+
+// schemaVersion 缓存表结构版本；不符则整库重建。
+const schemaVersion = 1
+
+// Store 本地缓存。
+type Store struct {
+	db *sql.DB
+}
+
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // modernc/sqlite 并发写限制
+	s := &Store{db: db}
+	if err := s.init(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) init() error {
+	if _, err := s.db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`); err != nil {
+		return err
+	}
+	var v int
+	err := s.db.QueryRow(`SELECT version FROM schema_meta`).Scan(&v)
+	switch {
+	case err == nil && v == schemaVersion:
+		return nil
+	case err == nil && v != schemaVersion:
+		// 版本不符，整库重建
+		if _, err := s.db.Exec(`DROP TABLE entries; DROP TABLE schema_meta;`); err != nil {
+			return err
+		}
+	case err != nil:
+		// 首次建库
+	}
+	_, err = s.db.Exec(`
+CREATE TABLE IF NOT EXISTS schema_meta (version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS entries (
+	parent TEXT NOT NULL,        -- 父目录 vpath，根子项的 parent 为 ''
+	name TEXT NOT NULL,
+	path TEXT NOT NULL PRIMARY KEY,  -- 完整 vpath（相对根），根为 '.'
+	size INTEGER NOT NULL,
+	is_dir INTEGER NOT NULL,
+	mod_time INTEGER NOT NULL,   -- unix seconds
+	etag TEXT NOT NULL DEFAULT '',
+	indexed_at INTEGER NOT NULL  -- 索引时间
+);
+CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(parent);
+INSERT INTO schema_meta (version) VALUES (?);`, schemaVersion)
+	return err
+}
+
+// Info 转换vfs.Info → 行。
+func upsertStmt() string {
+	return `INSERT INTO entries (parent, name, path, size, is_dir, mod_time, etag, indexed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(path) DO UPDATE SET
+	parent=excluded.parent, name=excluded.name, size=excluded.size,
+	is_dir=excluded.is_dir, mod_time=excluded.mod_time, etag=excluded.etag,
+	indexed_at=excluded.indexed_at`
+}
+
+// Rebuild 全量重建索引：清空后写入整棵树。
+func (s *Store) Rebuild(ctx context.Context, fs vfs.FS, progress func(done int), onError func(path string, err error) error) error {
+	if _, err := s.db.Exec(`DELETE FROM entries;`); err != nil {
+		return err
+	}
+	done := 0
+	err := fs.Walk(ctx, ".", func(i vfs.Info) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.Put(ctx, i); err != nil {
+			if onError != nil {
+				return onError(i.Path, err)
+			}
+			return err
+		}
+		done++
+		if progress != nil {
+			progress(done)
+		}
+		return nil
+	})
+	return err
+}
+
+// Put 写入/更新单条记录（写穿用）。
+func (s *Store) Put(ctx context.Context, i vfs.Info) error {
+	parent := vfsParent(i.Path)
+	_, err := s.db.ExecContext(ctx, upsertStmt(),
+		parent, i.Name, i.Path, i.Size, boolInt(i.IsDir), i.ModTime.Unix(), i.ETag, time.Now().Unix())
+	return err
+}
+
+// Delete 删除记录；目录时级联删除所有后代。
+func (s *Store) Delete(ctx context.Context, path string) error {
+	prefix := path + "/%"
+	if path == "." {
+		prefix = "/%"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM entries WHERE path = ? OR path LIKE ?`, path, prefix)
+	return err
+}
+
+// Rename 重命名：目录时级联更新所有后代路径（parent_id 树下只改受影响行的 path 与 parent）。
+func (s *Store) Rename(ctx context.Context, oldPath, newPath string) error {
+	oldPrefix := oldPath + "/%"
+	newPrefix := newPath + "/"
+	if oldPath == "." {
+		oldPrefix = "/%"
+		newPrefix = newPath + "/"
+	}
+	// 1. 更新后代：path/parent 前缀整段替换（"/old" → "/new"，len(oldPath)+2 跳过 oldPath 本身和斜杠）
+	_, err := s.db.ExecContext(ctx, `
+UPDATE entries SET
+	path = ? || substr(path, ?),
+	parent = CASE
+		WHEN parent = ? THEN ?
+		ELSE ? || substr(parent, ?)
+	END
+WHERE path LIKE ? OR parent = ? OR parent LIKE ?`,
+		newPrefix, len(oldPath)+2,
+		oldPath, newPath,
+		newPrefix, len(oldPath)+2,
+		oldPrefix, oldPath, oldPrefix)
+	if err != nil {
+		return err
+	}
+	// 2. 更新目标自身
+	parent := vfsParent(newPath)
+	name := newPath
+	if i := lastIndexByte(newPath, '/'); i >= 0 {
+		name = newPath[i+1:]
+	}
+	_, err = s.db.ExecContext(ctx,
+		`UPDATE entries SET path=?, parent=?, name=? WHERE path=?`,
+		newPath, parent, name, oldPath)
+	return err
+}
+
+// List 读缓存的目录子项。ok=false 表示缓存无此目录记录（未索引或被清）。
+// 注意：空目录与未索引都返回空切片，用 HasDir 区分。
+func (s *Store) List(ctx context.Context, dir string) ([]vfs.Info, bool, error) {
+	if dir == "." {
+		dir = ""
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT path, name, size, is_dir, mod_time, etag FROM entries WHERE parent = ? ORDER BY is_dir DESC, name`, dir)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var out []vfs.Info
+	for rows.Next() {
+		var i vfs.Info
+		var isDir int
+		var mod int64
+		if err := rows.Scan(&i.Path, &i.Name, &i.Size, &isDir, &mod, &i.ETag); err != nil {
+			return nil, false, err
+		}
+		i.IsDir = isDir == 1
+		i.ModTime = time.Unix(mod, 0)
+		out = append(out, i)
+	}
+	ok, err := s.HasDir(ctx, dir)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, ok, nil
+}
+
+// HasDir 缓存中是否存在该目录（或根已索引过）。
+func (s *Store) HasDir(ctx context.Context, dir string) (bool, error) {
+	if dir == "." || dir == "" {
+		var n int
+		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries`).Scan(&n)
+		return err == nil && n >= 0, err
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM entries WHERE path = ? AND is_dir = 1`, dir).Scan(&n)
+	return n > 0, err
+}
+
+// Search 按名称模糊搜索（LIKE，含子目录）。
+func (s *Store) Search(ctx context.Context, query string) ([]vfs.Info, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT path, name, size, is_dir, mod_time, etag FROM entries
+WHERE name LIKE '%' || ? || '%' COLLATE NOCASE
+ORDER BY is_dir DESC, name LIMIT 500`, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []vfs.Info
+	for rows.Next() {
+		var i vfs.Info
+		var isDir int
+		var mod int64
+		if err := rows.Scan(&i.Path, &i.Name, &i.Size, &isDir, &mod, &i.ETag); err != nil {
+			return nil, err
+		}
+		i.IsDir = isDir == 1
+		i.ModTime = time.Unix(mod, 0)
+		out = append(out, i)
+	}
+	return out, rows.Err()
+}
+
+// Count 总条目数。
+func (s *Store) Count(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries`).Scan(&n)
+	return n, err
+}
+
+func vfsParent(path string) string {
+	if i := lastIndexByte(path, '/'); i >= 0 {
+		return path[:i]
+	}
+	return ""
+}
+
+// DumpAll 调试用：返回所有行的 path|parent。
+func (s *Store) DumpAll() ([]string, error) {
+	rows, err := s.db.Query(`SELECT path, parent, is_dir FROM entries ORDER BY path`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p, pa string
+		var d int
+		if err := rows.Scan(&p, &pa, &d); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("%s (parent=%q dir=%d)", p, pa, d))
+	}
+	return out, rows.Err()
+}
+
+func lastIndexByte(s string, b byte) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == b {
+			return i
+		}
+	}
+	return -1
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
