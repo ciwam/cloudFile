@@ -195,9 +195,11 @@ SELECT path, name, size, is_dir, mod_time, etag FROM entries WHERE parent = ? OR
 // HasDir 缓存中是否存在该目录（或根已索引过）。
 func (s *Store) HasDir(ctx context.Context, dir string) (bool, error) {
 	if dir == "." || dir == "" {
+		// 空库视为未索引：根命中以有任何条目为准（空目录云端极罕见，
+		// 而误判命中会永远显示空列表）
 		var n int
 		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries`).Scan(&n)
-		return err == nil && n >= 0, err
+		return n > 0, err
 	}
 	var n int
 	err := s.db.QueryRowContext(ctx,

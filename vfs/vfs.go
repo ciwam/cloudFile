@@ -18,20 +18,20 @@ var ErrExist = errors.New("vfs: already exist")
 type Conflict string
 
 const (
-	ConflictFail      Conflict = "fail"   // 返回 ErrExist
+	ConflictFail      Conflict = "fail" // 返回 ErrExist
 	ConflictOverwrite Conflict = "overwrite"
-	ConflictSkip      Conflict = "skip"    // 跳过该文件，静默不视为错误
-	ConflictRename    Conflict = "rename"  // 自动改名 name(1).ext
+	ConflictSkip      Conflict = "skip"   // 跳过该文件，静默不视为错误
+	ConflictRename    Conflict = "rename" // 自动改名 name(1).ext
 )
 
 // Info 文件/目录元数据。
 type Info struct {
-	Path  string // 相对根的 POSIX 路径，目录以 / 结尾不含；根为 "."
-	Name  string
-	Size  int64
-	IsDir bool
+	Path    string // 相对根的 POSIX 路径，目录以 / 结尾不含；根为 "."
+	Name    string
+	Size    int64
+	IsDir   bool
 	ModTime time.Time
-	ETag  string // WebDAV 后端提供，本地后端为空
+	ETag    string // WebDAV 后端提供，本地后端为空
 }
 
 // FS 统一文件系统接口。

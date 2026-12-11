@@ -6,6 +6,7 @@ package webdav
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -19,10 +20,10 @@ import (
 
 // Config WebDAV 连接配置。
 type Config struct {
-	BaseURL string // 如 https://webdav.123pan.cn/webdav
+	BaseURL  string // 如 https://webdav.123pan.cn/webdav
 	Username string
 	Password string
-	Timeout time.Duration // 单请求超时
+	Timeout  time.Duration // 单请求超时
 }
 
 // FS WebDAV 后端。
@@ -36,10 +37,16 @@ func New(cfg Config) *FS {
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
+	transport := &http.Transport{
+		// 123 盘实测：HTTP/2 并发 PUT 会收到 PROTOCOL_ERROR，强制 HTTP/1.1。
+		// 置空 TLSNextProto 禁用 h2（Go 对 https 默认自动启用）。
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
 	return &FS{
 		cfg: cfg,
 		http: &http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: transport,
 			// GET 的 302 签名 URL 必须跟随；非 GET 的重定向不自动处理
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
@@ -120,13 +127,13 @@ func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([
 	defer resp.Body.Close()
 	var ms struct {
 		Responses []struct {
-			Href string `xml:"href"`
+			Href     string `xml:"href"`
 			Propstat []struct {
 				Prop struct {
-					DisplayName string `xml:"displayname"`
-					GetContentLength int64 `xml:"getcontentlength"`
-					GetLastModified string `xml:"getlastmodified"`
-					ResourceType struct {
+					DisplayName      string `xml:"displayname"`
+					GetContentLength int64  `xml:"getcontentlength"`
+					GetLastModified  string `xml:"getlastmodified"`
+					ResourceType     struct {
 						Collection *struct{} `xml:"collection"`
 					} `xml:"resourcetype"`
 					GetETag string `xml:"getetag"`
@@ -170,10 +177,10 @@ func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([
 // Depth:0 时响应 href 即目标自身，rel 会推导为目录名——由调用方（Stat）处理。
 func parseHref(href string, propstats []struct {
 	Prop struct {
-		DisplayName string `xml:"displayname"`
-		GetContentLength int64 `xml:"getcontentlength"`
-		GetLastModified string `xml:"getlastmodified"`
-		ResourceType struct {
+		DisplayName      string `xml:"displayname"`
+		GetContentLength int64  `xml:"getcontentlength"`
+		GetLastModified  string `xml:"getlastmodified"`
+		ResourceType     struct {
 			Collection *struct{} `xml:"collection"`
 		} `xml:"resourcetype"`
 		GetETag string `xml:"getetag"`

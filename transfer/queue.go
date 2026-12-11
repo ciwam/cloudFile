@@ -1,0 +1,322 @@
+// Package transfer 实现上传/下载的统一传输队列：任务、进度、取消。
+package transfer
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wangs/cloudFile/vfs"
+)
+
+// State 任务状态。
+type State string
+
+const (
+	StatePending   State = "pending"
+	StateRunning   State = "running"
+	StateDone      State = "done"
+	StateFailed    State = "failed"
+	StateCanceled  State = "canceled"
+	StateVerifying State = "verifying"
+)
+
+// Task 一个传输任务。
+type Task struct {
+	ID          int
+	Kind        string // "upload" | "download"
+	Remote      string // 云端路径
+	Local       string // 本地路径
+	Size        int64
+	Done        int64
+	State       State
+	Err         string
+	Cancel      context.CancelFunc
+	DeleteAfter bool // 上传成功后删本地副本
+	StartedAt   time.Time
+}
+
+// Queue 传输队列。
+type Queue struct {
+	mu       sync.Mutex
+	tasks    []*Task
+	nextID   int
+	fs       vfs.FS
+	onChange func() // 主线程通知（由 app 层设置，已用 win.Update 包装）
+}
+
+func NewQueue() *Queue { return &Queue{} }
+
+func (q *Queue) SetFS(fs vfs.FS) { q.fs = fs }
+
+func (q *Queue) SetOnChange(fn func()) { q.onChange = fn }
+
+func (q *Queue) notify() {
+	if q.onChange != nil {
+		q.onChange()
+	}
+}
+
+func (q *Queue) snapshot() []Task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := make([]Task, 0, len(q.tasks))
+	for _, t := range q.tasks {
+		tt := *t
+		out = append(out, tt)
+	}
+	return out
+}
+
+// Tasks 返回任务列表拷贝。
+func (q *Queue) Tasks() []Task { return q.snapshot() }
+
+// ActiveCount 进行中的任务数。
+func (q *Queue) ActiveCount() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := 0
+	for _, t := range q.tasks {
+		if t.State == StateRunning || t.State == StatePending || t.State == StateVerifying {
+			n++
+		}
+	}
+	return n
+}
+
+// EnqueueUpload 添加上传任务（并发执行由 goroutine 直接跑，队列只记录状态）。
+func (q *Queue) EnqueueUpload(local, remote string, size int64, conflict vfs.Conflict, deleteAfter bool) *Task {
+	q.mu.Lock()
+	q.nextID++
+	t := &Task{ID: q.nextID, Kind: "upload", Local: local, Remote: remote, Size: size, State: StatePending, DeleteAfter: deleteAfter}
+	q.tasks = append(q.tasks, t)
+	q.mu.Unlock()
+
+	go q.runUpload(t, conflict)
+	q.notify()
+	return t
+}
+
+// EnqueueDownload 添加下载任务。
+func (q *Queue) EnqueueDownload(remote, local string, size int64) *Task {
+	q.mu.Lock()
+	q.nextID++
+	t := &Task{ID: q.nextID, Kind: "download", Remote: remote, Local: local, Size: size, State: StatePending}
+	q.tasks = append(q.tasks, t)
+	q.mu.Unlock()
+
+	go q.runDownload(t)
+	q.notify()
+	return t
+}
+
+func (q *Queue) setTask(id int, fn func(*Task)) {
+	q.mu.Lock()
+	for _, t := range q.tasks {
+		if t.ID == id {
+			fn(t)
+			break
+		}
+	}
+	q.mu.Unlock()
+	q.notify()
+}
+
+func (q *Queue) runUpload(t *Task, conflict vfs.Conflict) {
+	ctx, cancel := context.WithCancel(context.Background())
+	q.setTask(t.ID, func(t2 *Task) {
+		t2.State = StateRunning
+		t2.Cancel = cancel
+		t2.StartedAt = time.Now()
+	})
+
+	f, err := os.Open(t.Local)
+	if err != nil {
+		q.fail(t.ID, err)
+		return
+	}
+	defer f.Close()
+
+	progress := &progressReader{r: f, total: t.Size, onProgress: func(done int64) {
+		q.setTask(t.ID, func(t2 *Task) { t2.Done = done })
+	}}
+	info, err := q.fs.Put(ctx, t.Remote, progress, t.Size, conflict)
+	if err != nil {
+		if ctx.Err() != nil {
+			q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled })
+			return
+		}
+		q.fail(t.ID, err)
+		return
+	}
+	if info == nil { // skip
+		q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled; t2.Err = "已跳过（云端同名）" })
+		return
+	}
+	// 校验（Put 内部已做大小校验；ETag 可用时云端返回）
+	q.setTask(t.ID, func(t2 *Task) {
+		t2.State = StateVerifying
+		t2.Done = t2.Size
+	})
+	q.setTask(t.ID, func(t2 *Task) {
+		t2.State = StateDone
+		t2.Done = t2.Size
+	})
+	if t.DeleteAfter {
+		// 废纸篓删除在任务标记完成后台执行，允许有延迟
+		go func() {
+			deadline := time.Now().Add(60 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(t.Local); os.IsNotExist(err) {
+					return
+				}
+				if err := trashLocal(t.Local); err == nil {
+					// rename/osascript 提交成功；Finder 路径实际移动是异步的，轮询确认
+					for i := 0; i < 20; i++ {
+						time.Sleep(500 * time.Millisecond)
+						if _, err := os.Stat(t.Local); os.IsNotExist(err) {
+							return
+						}
+					}
+				} else {
+					fmt.Fprintf(os.Stderr, "[transfer] trash %s: %v\n", t.Local, err)
+				}
+				time.Sleep(time.Second)
+			}
+			q.setTask(t.ID, func(t2 *Task) { t2.Err = "上传成功但删除本地失败" })
+		}()
+	}
+}
+
+func (q *Queue) runDownload(t *Task) {
+	ctx, cancel := context.WithCancel(context.Background())
+	q.setTask(t.ID, func(t2 *Task) {
+		t2.State = StateRunning
+		t2.Cancel = cancel
+		t2.StartedAt = time.Now()
+	})
+	// 123 盘 CDN 实测：连接可能提前 EOF（截断），下载后校验大小，不符重试
+	const maxAttempts = 3
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled })
+			return
+		}
+		n, err := q.downloadOnce(ctx, t)
+		if err == nil && n == t.Size {
+			break
+		}
+		if err != nil && ctx.Err() != nil {
+			q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled })
+			return
+		}
+		if attempt == maxAttempts {
+			if err == nil {
+				err = fmt.Errorf("下载不完整: 得到 %d / %d 字节（CDN 截断）", n, t.Size)
+			}
+			q.fail(t.ID, err)
+			return
+		}
+		time.Sleep(time.Duration(attempt) * time.Second)
+	}
+	q.setTask(t.ID, func(t2 *Task) { t2.State = StateDone; t2.Done = t2.Size })
+}
+
+// downloadOnce 单次下载尝试，返回写入字节数。
+func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
+	rc, err := q.fs.Open(ctx, t.Remote)
+	if err != nil {
+		return 0, err
+	}
+	defer rc.Close()
+	if err := os.MkdirAll(filepath.Dir(t.Local), 0o755); err != nil {
+		return 0, err
+	}
+	dst, err := os.Create(t.Local)
+	if err != nil {
+		return 0, err
+	}
+	pr := &progressReader{r: rc, total: t.Size, onProgress: func(done int64) {
+		q.setTask(t.ID, func(t2 *Task) { t2.Done = done })
+	}}
+	n, copyErr := io.Copy(dst, pr)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		os.Remove(t.Local) // 清理半成品
+		return n, copyErr
+	}
+	if closeErr != nil {
+		return n, closeErr
+	}
+	return n, nil
+}
+
+func (q *Queue) fail(id int, err error) {
+	q.setTask(id, func(t *Task) { t.State = StateFailed; t.Err = err.Error() })
+}
+
+// Cancel 取消任务。
+func (q *Queue) Cancel(id int) {
+	q.mu.Lock()
+	var cancel context.CancelFunc
+	for _, t := range q.tasks {
+		if t.ID == id && t.Cancel != nil {
+			cancel = t.Cancel
+			break
+		}
+	}
+	q.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// ClearFinished 清除已完成/已取消/已失败的任务记录。
+func (q *Queue) ClearFinished() {
+	q.mu.Lock()
+	var keep []*Task
+	for _, t := range q.tasks {
+		switch t.State {
+		case StateDone, StateCanceled, StateFailed:
+		default:
+			keep = append(keep, t)
+		}
+	}
+	q.tasks = keep
+	q.mu.Unlock()
+	q.notify()
+}
+
+// trashLocal 删除本地文件进废纸篓（macOS）；失败时退回直接删除由调用方决定，这里只尝试废纸篓。
+func trashLocal(path string) error {
+	return trashDarwin(path)
+}
+
+type progressReader struct {
+	r          io.Reader
+	total      int64
+	done       int64
+	onProgress func(int64)
+	lastTick   time.Time
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	if p.r == nil {
+		return 0, io.EOF
+	}
+	n, err := p.r.Read(b)
+	p.done += int64(n)
+	if time.Since(p.lastTick) > 100*time.Millisecond && p.onProgress != nil {
+		p.lastTick = time.Now()
+		p.onProgress(p.done)
+	}
+	return n, err
+}
+
+var _ = fmt.Sprintf
+var _ = strings.TrimSpace

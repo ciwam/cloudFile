@@ -64,10 +64,10 @@ func main() {
 
 	// 云端建树：root/{docs/{a.txt,b.txt}, pics/c.jpg, top.txt}
 	tree := map[string]string{
-		root + "/docs/a.txt":  "aaa",
-		root + "/docs/b.txt":  "bbbb",
-		root + "/pics/c.jpg":  "ccc",
-		root + "/top.txt":     "top",
+		root + "/docs/a.txt": "aaa",
+		root + "/docs/b.txt": "bbbb",
+		root + "/pics/c.jpg": "ccc",
+		root + "/top.txt":    "top",
 	}
 	// 123 盘 MkdirAll 依赖 Stat，目录层级刚建时有可见性延迟，逐层重试
 	if err := fs.MkdirAll(ctx, root); err != nil {
