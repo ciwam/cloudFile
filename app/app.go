@@ -1117,7 +1117,7 @@ func (a *App) toolbar(c *ui.Context) {
 		ui.Spacer(c)
 		t := c.Theme()
 		ui.Icon(c, icons.Cloud).Size(14, 14).TextColor(t.TextMuted)
-		ui.Text(c, "本地 ⇄ 123 网盘").FontSize(12).TextColor(t.TextMuted)
+		ui.Text(c, "本地 ⇄ 云端").FontSize(12).TextColor(t.TextMuted)
 	})
 }
 
