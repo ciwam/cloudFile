@@ -79,7 +79,7 @@ type App struct {
 
 	showTrans bool
 
-	transTab     int             // 0=进度 1=记录
+	panelKind    int             // 底部面板：0=进度 1=记录 2=索引
 	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
 
 	// MCP 服务端（扩展 → AI）
@@ -122,7 +122,7 @@ const (
 )
 
 func New(fs vfs.FS, store *cache.Store) *App {
-	a := &App{fs: fs, store: store, tq: transfer.NewQueue(), panelHeight: 180}
+	a := &App{fs: fs, store: store, tq: transfer.NewQueue(), panelHeight: 190}
 	a.local = &pane{side: "local", cwd: strings.TrimPrefix(mustHome(), "/")}
 	a.cloud = &pane{side: "cloud", cwd: "."}
 	return a
@@ -933,7 +933,7 @@ func (a *App) view(c *ui.Context) {
 				})
 			},
 			func() {
-				switch a.transTab {
+				switch a.panelKind {
 				case 1:
 					a.historyPanel(c)
 				case 2:
@@ -941,7 +941,7 @@ func (a *App) view(c *ui.Context) {
 				default:
 					a.transferPanel(c)
 				}
-			}).Fill()
+			}).SplitSecond().SplitLimits(ui.SplitLimits{SecondMin: 120, SecondMax: 480}).Fill()
 	} else {
 		ui.Row(c).Grow(1).Children(func() {
 			a.paneView(c, a.local, "本地文件", icons.Disk)
@@ -954,22 +954,30 @@ func (a *App) view(c *ui.Context) {
 // toolbar 顶部全局工具栏（作用于选中的一侧；简化：云端操作放云端栏头）。
 func (a *App) toolbar(c *ui.Context) {
 	ui.Toolbar(c, func() {
-		if ui.Button(c.Key("trans-toggle"), "传输").Clicked() {
-			// "传输"指向传输自己的 Tab：面板当前停在别的 Tab（如索引）时，
-			// 先切回进度页再显示，否则点"传输"弹出的还是索引界面
-			if a.showTrans && a.transTab != 2 {
+		// 进度、记录是两个独立面板：panelKind 记录当前显示的面板，
+		// 再次点击同一按钮收起，点另一按钮切换
+		if ui.Button(c.Key("trans-toggle"), "进度").Clicked() {
+			if a.showTrans && a.panelKind == 0 {
 				a.showTrans = false
 			} else {
-				a.transTab = 0
+				a.panelKind = 0
+				a.showTrans = true
+			}
+		}
+		if ui.Button(c.Key("history-toggle"), "记录").Clicked() {
+			if a.showTrans && a.panelKind == 1 {
+				a.showTrans = false
+			} else {
+				a.panelKind = 1
 				a.showTrans = true
 			}
 		}
 		if ui.Button(c.Key("index-toggle"), "索引").Clicked() {
-			if a.showTrans && a.transTab == 2 {
+			if a.showTrans && a.panelKind == 2 {
 				a.showTrans = false
 			} else {
+				a.panelKind = 2
 				a.showTrans = true
-				a.transTab = 2
 			}
 		}
 		if ui.Button(c.Key("settings"), "设置").Clicked() {
@@ -1509,24 +1517,14 @@ func (a *App) transferPanel(c *ui.Context) {
 	copy(sorted, tasks)
 	sort.SliceStable(sorted, func(i, j int) bool { return rank(sorted[i]) < rank(sorted[j]) })
 
-	ui.Column(c).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
-		// 标题栏：进度/记录 Tab + 状态 + 关闭
-		ui.Row(c).Padding(8, 14).Gap(10).Children(func() {
-			if a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
-				a.transTab != 0 && ui.Button(c.Key("tab-progress"), "进度").Clicked() {
-				a.transTab = 0
-			}
-			if a.transTab == 1 && ui.PrimaryButton(c.Key("tab-history"), "记录").Clicked() ||
-				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked() {
-				a.transTab = 1
-			}
-			if a.transTab == 0 {
-				if active > 0 {
-					ui.Spinner(c)
-					ui.Textf(c, "%d 个进行中", active).TextColor(t.TextMuted)
-				} else {
-					ui.Text(c, "全部完成").TextColor(t.Success)
-				}
+	ui.Column(c).Grow(1).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
+		// 标题：状态摘要 + 关闭（进度/记录已拆为两个独立面板，面板内不再有 Tab）
+		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+			if active > 0 {
+				ui.Spinner(c)
+				ui.Textf(c, "传输 %d 个进行中", active).TextColor(t.TextMuted)
+			} else {
+				ui.Text(c, "传输全部完成").TextColor(t.Success)
 			}
 			ui.Spacer(c)
 			if ui.Button(c.Key("trans-close"), "×").Clicked() {
@@ -1534,7 +1532,7 @@ func (a *App) transferPanel(c *ui.Context) {
 			}
 		})
 		if len(sorted) == 0 {
-			ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Grow(1).Fill().Justify(ui.Center).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "暂无传输任务").TextColor(t.TextMuted)
 			})
 		} else {
@@ -1656,19 +1654,10 @@ func (a *App) historyPanel(c *ui.Context) {
 		return timeOf(sorted[i]).After(timeOf(sorted[j]))
 	})
 
-	ui.Column(c).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
-		ui.Row(c).Padding(8, 14).Gap(10).Children(func() {
-			if a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
-				a.transTab != 0 && ui.Button(c.Key("tab-progress"), "进度").Clicked() {
-				a.transTab = 0
-			}
-			if a.transTab == 1 && ui.PrimaryButton(c.Key("tab-history"), "记录").Clicked() ||
-				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked() {
-				a.transTab = 1
-			}
-			if a.transTab == 1 {
-				ui.Textf(c, "%d 条", len(sorted)).TextColor(t.TextMuted)
-			}
+	ui.Column(c).Grow(1).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
+		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "传输记录").Bold()
+			ui.Textf(c, "%d 条", len(sorted)).TextColor(t.TextMuted)
 			ui.Spacer(c)
 			if ui.Button(c.Key("history-clear"), "清空记录").Clicked() {
 				a.transHistory = nil
@@ -1678,7 +1667,7 @@ func (a *App) historyPanel(c *ui.Context) {
 			}
 		})
 		if len(sorted) == 0 {
-			ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Grow(1).Fill().Justify(ui.Center).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "暂无传输记录").TextColor(t.TextMuted)
 			})
 		} else {
@@ -1752,7 +1741,7 @@ func searchPlaceholder(side string) string {
 func (a *App) indexPanel(c *ui.Context) {
 	t := c.Theme()
 	last := a.store.LastIndexed(context.Background())
-	ui.Column(c).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
+	ui.Column(c).Grow(1).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
 		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
 			if a.idxRunning {
 				ui.Spinner(c)
@@ -1770,7 +1759,7 @@ func (a *App) indexPanel(c *ui.Context) {
 				a.showTrans = false
 			}
 		})
-		ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Gap(8).Padding(0, 24).Children(func() {
+		ui.Column(c).Grow(1).Fill().Justify(ui.Center).AlignItems(ui.Center).Gap(8).Padding(0, 24).Children(func() {
 			if a.idxErr != "" {
 				ui.Text(c, a.idxErr).TextColor(t.Danger).Wrap()
 			}
