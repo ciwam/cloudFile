@@ -531,6 +531,29 @@ func (q *Queue) Cancel(id int) {
 	}
 }
 
+// Retry 重新入队一个失败的任务（同参数，新 ID）。返回新任务；找不到
+// 原任务或其状态不是失败时返回 nil。
+func (q *Queue) Retry(id int) *Task {
+	q.mu.Lock()
+	var src *Task
+	for _, t := range q.tasks {
+		if t.ID == id && t.State == StateFailed {
+			tt := *t
+			src = &tt
+			break
+		}
+	}
+	q.mu.Unlock()
+	if src == nil {
+		return nil
+	}
+	logf("[队列] 重试 #%d %s", id, src.Remote)
+	if src.Kind == "upload" {
+		return q.EnqueueUploadBatch(src.Local, src.Remote, src.Size, vfs.ConflictRename, src.DeleteAfter, src.Batch)
+	}
+	return q.EnqueueDownload(src.Remote, src.Local, src.Size)
+}
+
 // StatesByID 返回指定任务 ID 的状态拷贝（找不到的 ID 不在结果里）。
 func (q *Queue) StatesByID(ids []int) map[int]Task {
 	q.mu.Lock()

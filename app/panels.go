@@ -120,6 +120,11 @@ func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
 				a.tq.Cancel(tk.ID)
 			}
 		}
+		if tk.State == transfer.StateFailed {
+			if ui.Button(c.Key(fmt.Sprintf("retry-%d", tk.ID)), "重试").Clicked() {
+				a.tq.Retry(tk.ID)
+			}
+		}
 	})
 }
 
@@ -230,6 +235,12 @@ func (a *App) historyCard(c *ui.Context, tk transfer.Task) {
 		}
 		ui.Text(c, dir).FontSize(11).TextColor(t.TextMuted).SingleLine()
 		ui.Textf(c, "%s %s", stateText, when.Format("15:04")).FontSize(11).TextColor(stateColor).SingleLine()
+		if tk.State == transfer.StateFailed {
+			// 历史记录里的任务快照带原 ID，直接可重试
+			if ui.Button(c.Key(fmt.Sprintf("history-retry-%d", tk.ID)), "重试").Clicked() {
+				a.tq.Retry(tk.ID)
+			}
+		}
 	})
 }
 
