@@ -64,6 +64,9 @@ type App struct {
 
 	showTrans bool
 
+	showHistory     bool           // 底部传输记录面板开关
+	transHistory    []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
+
 	// MCP 服务端（扩展 → AI）
 	mcpSrv      *mcp.Server
 	showMCPSet  bool   // 设置对话框开关
@@ -107,10 +110,18 @@ func Run(fs vfs.FS, store *cache.Store) error {
 }
 
 // wireTransferCallbacks 任务终态回调：上传成功写穿云端缓存并刷新云端栏，
-// 下载成功刷新本地栏（不阻塞传输 goroutine）。
+// 下载成功刷新本地栏（不阻塞传输 goroutine）；终态任务记入传输记录。
 func (a *App) wireTransferCallbacks() {
 	a.tq.SetOnTaskDone(func(tk transfer.Task) {
 		a.win.Update(func() {
+			// 记入传输历史（最新在前，上限 200 条）
+			switch tk.State {
+			case transfer.StateDone, transfer.StateFailed, transfer.StateCanceled:
+				a.transHistory = append([]transfer.Task{tk}, a.transHistory...)
+				if len(a.transHistory) > 200 {
+					a.transHistory = a.transHistory[:200]
+				}
+			}
 			switch {
 			case tk.Kind == "upload" && tk.State == transfer.StateDone:
 				// 写穿：上传成功的文件立即进缓存，云端栏马上可见
@@ -499,8 +510,11 @@ func (a *App) view(c *ui.Context) {
 			a.paneView(c, a.local, "本地文件", "💾")
 			a.paneView(c, a.cloud, "123 网盘", "☁️")
 		})
-		// 传输进度停靠在窗口底部，工具栏"传输"按钮切换显示/隐藏
-		if a.showTrans {
+		// 传输进度停靠在窗口底部，工具栏"传输"按钮切换显示/隐藏；
+		// "传输记录"显示历史面板（与进度面板互斥）
+		if a.showHistory {
+			a.historyPanel(c)
+		} else if a.showTrans {
 			a.transferPanel(c)
 		}
 	})
@@ -512,6 +526,9 @@ func (a *App) toolbar(c *ui.Context) {
 	ui.Toolbar(c, func() {
 		if ui.Button(c.Key("trans-toggle"), "传输").Clicked() {
 			a.showTrans = !a.showTrans
+		}
+		if ui.Button(c.Key("history-toggle"), "传输记录").Clicked() {
+			a.showHistory = !a.showHistory
 		}
 		if ui.Button(c.Key("settings"), "设置").Clicked() {
 			a.mcpPortText = fmt.Sprintf("%d", a.cfg.MCPPort)
@@ -1026,6 +1043,93 @@ func (a *App) transSpeed(tk transfer.Task) string {
 		return ""
 	}
 	return fmt.Sprintf("%s/s · %.0f%%", a.fmtSize(int64(float64(tk.Done)/secs)), float64(tk.Done)/float64(tk.Size)*100)
+}
+
+// historyPanel 底部传输记录面板：已完成/失败/取消的任务（最新在前）。
+func (a *App) historyPanel(c *ui.Context) {
+	t := c.Theme()
+	// 方向：最早 → 最近
+	timeOf := func(tk transfer.Task) time.Time { return tk.StartedAt }
+	sorted := make([]transfer.Task, len(a.transHistory))
+	copy(sorted, a.transHistory)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return timeOf(sorted[i]).After(timeOf(sorted[j]))
+	})
+
+	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
+		ui.Row(c).Padding(8, 14).Gap(6).Children(func() {
+			ui.Text(c, "传输记录").Bold()
+			ui.Textf(c, "%d 条", len(sorted)).TextColor(t.TextMuted)
+			ui.Spacer(c)
+			if ui.Button(c.Key("history-clear"), "清空记录").Clicked() {
+				a.transHistory = nil
+			}
+			if ui.Button(c.Key("history-close"), "×").Clicked() {
+				a.showHistory = false
+			}
+		})
+		if len(sorted) == 0 {
+			ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "暂无传输记录").TextColor(t.TextMuted)
+			})
+		} else {
+			ui.Row(c).Grow(1).Padding(0, 8, 8, 8).Gap(8).Children(func() {
+				for i := range sorted {
+					a.historyCard(c, sorted[i])
+				}
+			})
+		}
+	})
+}
+
+// historyCard 传输记录里的单条卡片。
+func (a *App) historyCard(c *ui.Context, tk transfer.Task) {
+	t := c.Theme()
+	stateText, stateColor := a.transState(tk, t)
+	when := tk.StartedAt
+	if when.IsZero() {
+		when = time.Now()
+	}
+	ui.Column(c).Width(220).Padding(8, 10).Gap(4).Border(1, t.Border).Background(t.Surface).Children(func() {
+		ui.Row(c).Gap(6).Children(func() {
+			icon, iconColor := "⬆", t.Accent
+			switch {
+			case tk.Kind == "download":
+				icon, iconColor = "⬇", t.Accent
+			case tk.State == transfer.StateDone:
+				icon, iconColor = "✓", t.Success
+			case tk.State == transfer.StateFailed:
+				icon, iconColor = "✕", t.Danger
+			case tk.State == transfer.StateCanceled:
+				icon, iconColor = "—", t.TextMuted
+			}
+			ui.Text(c, icon).TextColor(iconColor)
+			name := filepath.Base(tk.Remote)
+			if tk.Kind == "upload" {
+				name = filepath.Base(tk.Local)
+			}
+			ui.Text(c, name).Grow(1).SingleLine()
+		})
+		if tk.State == transfer.StateFailed && tk.Err != "" {
+			ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Wrap()
+		} else {
+			ui.Row(c).Gap(8).Children(func() {
+				if tk.Size > 0 {
+					ui.Text(c, a.fmtSize(tk.Size)).FontSize(11).TextColor(t.TextMuted)
+				}
+				ui.Spacer(c)
+			})
+		}
+		ui.Row(c).Gap(8).Children(func() {
+			ui.Textf(c, "%s %s", stateText, when.Format("15:04")).FontSize(11).TextColor(stateColor).SingleLine()
+			ui.Spacer(c)
+			dir := "→ 云端"
+			if tk.Kind == "download" {
+				dir = "→ 本地"
+			}
+			ui.Text(c, dir).FontSize(11).TextColor(t.TextMuted).SingleLine()
+		})
+	})
 }
 
 func searchPlaceholder(side string) string {
