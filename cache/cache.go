@@ -51,8 +51,17 @@ func (s *Store) init() error {
 		_, err = s.db.Exec(createTables)
 		return err
 	case err == nil && v != schemaVersion:
-		// 版本不符，整库重建（幂等：不存在的表跳过）
-		if _, err := s.db.Exec(`DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS tombstones; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS schema_meta;`); err != nil {
+		// 版本不符，重建缓存表。凭据密文也在 meta 表（cred.* 键）——
+		// 打包版用户没有 .env.local，重建丢凭据即应用锁死，必须保留。
+		// meta 里除凭据外的索引进度键随重建一起清掉。
+		if _, err := s.db.Exec(`DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS tombstones; DROP TABLE IF EXISTS schema_meta;`); err != nil {
+			return err
+		}
+		// meta 表重建为仅含 cred.* 行
+		if _, err := s.db.Exec(`CREATE TABLE meta_new (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
+			INSERT INTO meta_new SELECT key, value FROM meta WHERE key LIKE 'cred.%';
+			DROP TABLE meta;
+			ALTER TABLE meta_new RENAME TO meta;`); err != nil {
 			return err
 		}
 	case err != nil:
