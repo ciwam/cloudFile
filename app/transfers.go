@@ -73,36 +73,18 @@ func (a *App) openRemoteFile(e vfs.Info) {
 			return
 		}
 		t := a.tq.EnqueueDownload(e.Path, local, e.Size)
-		deadline := time.Now().Add(10 * time.Minute)
-		for time.Now().Before(deadline) {
-			state := ""
-			for _, tk := range a.tq.Tasks() {
-				if tk.ID == t.ID {
-					state = string(tk.State)
-				}
-			}
-			if state == string(transfer.StateDone) || state == string(transfer.StateFailed) || state == string(transfer.StateCanceled) {
-				break
-			}
-			time.Sleep(300 * time.Millisecond)
-		}
-		ok := false
-		for _, tk := range a.tq.Tasks() {
-			if tk.ID == t.ID && tk.State == transfer.StateDone {
-				ok = true
-			}
-		}
-		if ok {
-			// 入内容缓存（改名/复制），打开与预览共用；失败则直接开临时文件
-			path, ferr := filecache.Finalize(key, ext, local)
-			if ferr != nil {
-				path = local
-			}
-			a.openLocalPath(path)
-		} else {
+		tk, ok := <-a.tq.Done(t.ID)
+		if !ok || tk.State != transfer.StateDone {
 			os.Remove(local)
 			win.Update(func() { a.cloud.loadErr = "下载失败: " + e.Name })
+			return
 		}
+		// 入内容缓存（改名/复制），打开与预览共用；失败则直接开临时文件
+		path, ferr := filecache.Finalize(key, ext, local)
+		if ferr != nil {
+			path = local
+		}
+		a.openLocalPath(path)
 	}()
 }
 

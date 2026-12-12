@@ -415,26 +415,8 @@ func (a *App) previewAsyncDownload(e vfs.Info, key string) {
 			return
 		}
 		t := a.tq.EnqueueDownload(e.Path, local, e.Size)
-		deadline := time.Now().Add(10 * time.Minute)
-		for time.Now().Before(deadline) {
-			state := ""
-			for _, tk := range a.tq.Tasks() {
-				if tk.ID == t.ID {
-					state = string(tk.State)
-				}
-			}
-			if state == string(transfer.StateDone) || state == string(transfer.StateFailed) || state == string(transfer.StateCanceled) {
-				break
-			}
-			time.Sleep(300 * time.Millisecond)
-		}
-		done := false
-		for _, tk := range a.tq.Tasks() {
-			if tk.ID == t.ID && tk.State == transfer.StateDone {
-				done = true
-			}
-		}
-		if !done {
+		tk, ok := <-a.tq.Done(t.ID)
+		if !ok || tk.State != transfer.StateDone {
 			os.Remove(local)
 			win.Update(func() {
 				if seq == a.previewSeq && a.preview.open {

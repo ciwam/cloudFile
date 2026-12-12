@@ -54,6 +54,7 @@ type Queue struct {
 	onTaskDone func(Task) // 任一任务到终态时回调（app 层写穿缓存/刷新视图）
 	batchDone  map[int]func(failed int)
 	batchSeen  map[int]int
+	doneChans  map[int][]chan Task // 等待单个任务终态的订阅者（Done）
 }
 
 func NewQueue() *Queue { return &Queue{} }
@@ -69,7 +70,8 @@ func (q *Queue) SetOnTaskDone(fn func(Task)) {
 	q.onTaskDone = fn
 }
 
-// taskDone 任务到终态时由 runUpload/runDownload 的状态设置路径调用。
+// taskDone 任务到终态时由 runUpload/runDownload 的状态设置路径调用：
+// 投递快照给 Done 的订阅者并触发 onTaskDone 回调（锁外）。
 func (q *Queue) taskDone(t *Task) {
 	q.mu.Lock()
 	fn := q.onTaskDone
@@ -77,10 +79,41 @@ func (q *Queue) taskDone(t *Task) {
 	if fn != nil {
 		snapshot = *t
 	}
+	if chans, ok := q.doneChans[t.ID]; ok {
+		delete(q.doneChans, t.ID)
+		for _, ch := range chans {
+			ch <- *t
+			close(ch)
+		}
+	}
 	q.mu.Unlock()
 	if fn != nil {
 		fn(snapshot)
 	}
+}
+
+// Done 返回一个 channel，任务到终态（Done/Failed/Canceled）时收到一份
+// 任务快照后关闭。任务已结束则立即投递；任务记录被 ClearFinished 清掉
+// 则只关闭不发送——等待方按收到值与否判断。
+func (q *Queue) Done(id int) <-chan Task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	ch := make(chan Task, 1)
+	for _, t := range q.tasks {
+		if t.ID == id {
+			switch t.State {
+			case StateDone, StateCanceled, StateFailed:
+				ch <- *t
+			}
+			close(ch)
+			return ch
+		}
+	}
+	if q.doneChans == nil {
+		q.doneChans = map[int][]chan Task{}
+	}
+	q.doneChans[id] = append(q.doneChans[id], ch)
+	return ch
 }
 
 func (q *Queue) notify() {
