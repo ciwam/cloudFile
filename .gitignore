@@ -2,3 +2,4 @@
 .env.local
 cf-ui-test/
 dist/
+.mygo/
