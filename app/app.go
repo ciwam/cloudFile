@@ -64,8 +64,8 @@ type App struct {
 
 	showTrans bool
 
-	showHistory     bool           // 底部传输记录面板开关
-	transHistory    []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
+	transTab     int             // 0=进度 1=记录
+	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
 
 	// MCP 服务端（扩展 → AI）
 	mcpSrv      *mcp.Server
@@ -510,12 +510,13 @@ func (a *App) view(c *ui.Context) {
 			a.paneView(c, a.local, "本地文件", "💾")
 			a.paneView(c, a.cloud, "123 网盘", "☁️")
 		})
-		// 传输进度停靠在窗口底部，工具栏"传输"按钮切换显示/隐藏；
-		// "传输记录"显示历史面板（与进度面板互斥）
-		if a.showHistory {
-			a.historyPanel(c)
-		} else if a.showTrans {
-			a.transferPanel(c)
+		// 传输面板停靠在窗口底部（进度/记录两个 Tab），工具栏"传输"按钮切换显示/隐藏
+		if a.showTrans {
+			if a.transTab == 1 {
+				a.historyPanel(c)
+			} else {
+				a.transferPanel(c)
+			}
 		}
 	})
 	a.dialogs(c)
@@ -526,9 +527,6 @@ func (a *App) toolbar(c *ui.Context) {
 	ui.Toolbar(c, func() {
 		if ui.Button(c.Key("trans-toggle"), "传输").Clicked() {
 			a.showTrans = !a.showTrans
-		}
-		if ui.Button(c.Key("history-toggle"), "传输记录").Clicked() {
-			a.showHistory = !a.showHistory
 		}
 		if ui.Button(c.Key("settings"), "设置").Clicked() {
 			a.mcpPortText = fmt.Sprintf("%d", a.cfg.MCPPort)
@@ -922,21 +920,25 @@ func (a *App) transferPanel(c *ui.Context) {
 	sort.SliceStable(sorted, func(i, j int) bool { return rank(sorted[i]) < rank(sorted[j]) })
 
 	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
-		// 标题栏
-		ui.Row(c).Padding(8, 14).Gap(6).Children(func() {
-			if active > 0 {
-				ui.Spinner(c)
+		// 标题栏：进度/记录 Tab + 状态 + 关闭
+		ui.Row(c).Padding(8, 14).Gap(10).Children(func() {
+			if (a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
+				a.transTab != 0 && ui.Button(c.Key("tab-progress"), "进度").Clicked()) {
+				a.transTab = 0
 			}
-			ui.Textf(c, "传输").Bold()
-			if active > 0 {
-				ui.Textf(c, "%d 个进行中", active).TextColor(t.TextMuted)
-			} else {
-				ui.Text(c, "全部完成").TextColor(t.Success)
+			if (a.transTab == 1 && ui.PrimaryButton(c.Key("tab-history"), "记录").Clicked() ||
+				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked()) {
+				a.transTab = 1
+			}
+			if a.transTab == 0 {
+				if active > 0 {
+					ui.Spinner(c)
+					ui.Textf(c, "%d 个进行中", active).TextColor(t.TextMuted)
+				} else {
+					ui.Text(c, "全部完成").TextColor(t.Success)
+				}
 			}
 			ui.Spacer(c)
-			if ui.Button(c.Key("clear"), "清除已完成").Clicked() {
-				a.tq.ClearFinished()
-			}
 			if ui.Button(c.Key("trans-close"), "×").Clicked() {
 				a.showTrans = false
 			}
@@ -949,6 +951,14 @@ func (a *App) transferPanel(c *ui.Context) {
 			ui.Row(c).Grow(1).Padding(0, 8, 8, 8).Gap(8).Children(func() {
 				for i := range sorted {
 					a.transferCard(c, sorted[i])
+				}
+			})
+		}
+		// 进度 Tab 专属操作
+		if active > 0 {
+			ui.Row(c).Padding(0, 14, 8, 8).Justify(ui.End).Children(func() {
+				if ui.Button(c.Key("clear"), "清除已完成").Clicked() {
+					a.tq.ClearFinished()
 				}
 			})
 		}
@@ -1057,15 +1067,24 @@ func (a *App) historyPanel(c *ui.Context) {
 	})
 
 	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
-		ui.Row(c).Padding(8, 14).Gap(6).Children(func() {
-			ui.Text(c, "传输记录").Bold()
-			ui.Textf(c, "%d 条", len(sorted)).TextColor(t.TextMuted)
+		ui.Row(c).Padding(8, 14).Gap(10).Children(func() {
+			if (a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
+				a.transTab != 0 && ui.Button(c.Key("tab-progress"), "进度").Clicked()) {
+				a.transTab = 0
+			}
+			if (a.transTab == 1 && ui.PrimaryButton(c.Key("tab-history"), "记录").Clicked() ||
+				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked()) {
+				a.transTab = 1
+			}
+			if a.transTab == 1 {
+				ui.Textf(c, "%d 条", len(sorted)).TextColor(t.TextMuted)
+			}
 			ui.Spacer(c)
 			if ui.Button(c.Key("history-clear"), "清空记录").Clicked() {
 				a.transHistory = nil
 			}
-			if ui.Button(c.Key("history-close"), "×").Clicked() {
-				a.showHistory = false
+			if ui.Button(c.Key("trans-close"), "×").Clicked() {
+				a.showTrans = false
 			}
 		})
 		if len(sorted) == 0 {
