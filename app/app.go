@@ -618,7 +618,6 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 	}
 	n := len(entries)
 	sel := p.selected
-	submitted := false
 	state := &ui.ListState{Selected: &sel}
 	// 拖出行：本地栏拖出本地绝对路径（FileData 可直接给 Finder/云端栏），
 	// 云端栏拖出云端 vpath（由本栏或对栏的 Drop 接收）
@@ -653,24 +652,31 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		}
 		return name
 	}
+	openRow := -1
 	if ui.Table(c, state, cols, n, func(row, col int) {
 		e := entries[row]
-		switch col {
-		case 0:
-			prefix := "📄 "
-			if e.IsDir {
-				prefix = "📁 "
+		// 双击在行上直接触发打开（不依赖选中状态，避免双击先选中、
+		// 下一帧才提交导致的"要点两次"）
+		if ui.Box(c).FillWidth().Children(func() {
+			switch col {
+			case 0:
+				prefix := "📄 "
+				if e.IsDir {
+					prefix = "📁 "
+				}
+				ui.Textf(c, "%s%s", prefix, e.Name).SingleLine()
+			case 1:
+				if !e.IsDir {
+					ui.Text(c, a.fmtSize(e.Size))
+				}
+			case 2:
+				ui.Text(c, e.ModTime.Format("2006-01-02 15:04"))
 			}
-			ui.Textf(c, "%s%s", prefix, e.Name).SingleLine()
-		case 1:
-			if !e.IsDir {
-				ui.Text(c, a.fmtSize(e.Size))
-			}
-		case 2:
-			ui.Text(c, e.ModTime.Format("2006-01-02 15:04"))
+		}).RowDoubleClicked() {
+			openRow = row
 		}
 	}).Grow(1).Fill().Submitted() {
-		submitted = true
+		openRow = sel
 	}
 	if sel != p.selected {
 		p.selected = sel
@@ -678,8 +684,8 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 			p.selPath = entries[sel].Path
 		}
 	}
-	if submitted && sel >= 0 && sel < n {
-		e := entries[sel]
+	if openRow >= 0 && openRow < n {
+		e := entries[openRow]
 		if e.IsDir {
 			a.navigatePane(p, e.Path)
 		} else if p.side == "cloud" {
