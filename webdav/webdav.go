@@ -41,11 +41,13 @@ func New(cfg Config) *FS {
 		// 123 盘实测：HTTP/2 并发 PUT 会收到 PROTOCOL_ERROR，强制 HTTP/1.1。
 		// 置空 TLSNextProto 禁用 h2（Go 对 https 默认自动启用）。
 		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+		ResponseHeaderTimeout: timeout, // 等响应头 30s：连不上/服务器卡死能及时失败
 	}
 	return &FS{
 		cfg: cfg,
 		http: &http.Client{
-			Timeout:   timeout,
+			// 不设 Client.Timeout——它计入 body 全程收发，大文件传输超 30s 必被
+			// 掐断。请求卡死由 ctx 取消（传输任务取消）与 ResponseHeaderTimeout 兜底。
 			Transport: transport,
 			// GET 的 302 签名 URL 必须跟随；非 GET 的重定向不自动处理
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -58,13 +60,21 @@ func New(cfg Config) *FS {
 	}
 }
 
+// url 把 vpath 拼到 BaseURL 后。路径逐段 PathEscape：文件名里的 %（非转义
+// 序列）会让 http.NewRequest 直接报 parse error，# 会把后面当 fragment 截断。
 func (f *FS) url(path string) string {
-	p := strings.Trim(path, "/")
 	u := strings.TrimSuffix(f.cfg.BaseURL, "/")
+	p := strings.Trim(path, "/")
 	if p == "" || p == "." {
 		return u + "/"
 	}
-	return u + "/" + p
+	var sb strings.Builder
+	sb.WriteString(u)
+	for _, seg := range strings.Split(p, "/") {
+		sb.WriteByte('/')
+		sb.WriteString(url.PathEscape(seg))
+	}
+	return sb.String()
 }
 
 func (f *FS) newReq(ctx context.Context, method, url string, body io.Reader) (*http.Request, error) {
@@ -432,7 +442,10 @@ func (f *FS) Rename(ctx context.Context, oldPath, newPath string) error {
 	if err != nil {
 		return err
 	}
-	dst, _ := url.Parse(f.url(newPath))
+	dst, err := url.Parse(f.url(newPath))
+	if err != nil {
+		return fmt.Errorf("webdav: 目标路径非法 %s: %w", newPath, err)
+	}
 	req.Header.Set("Destination", dst.String())
 	req.Header.Set("Overwrite", "F")
 	resp, err := f.http.Do(req)
