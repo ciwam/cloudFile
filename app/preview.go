@@ -92,6 +92,11 @@ func (a *App) togglePreview() {
 		a.closePreview()
 		return
 	}
+	// 按住空格的自动重复：关掉后紧接着的 repeat 会再次到这里，用时间
+	// 防抖避免开-关-开抖动
+	if time.Since(a.previewClosedAt) < 300*time.Millisecond {
+		return
+	}
 	p, e, ok := a.previewTarget()
 	if !ok || e.IsDir {
 		return
@@ -123,6 +128,7 @@ func (a *App) closePreview() {
 	a.preview.err = ""
 	a.preview.loading = false
 	a.previewSeq++
+	a.previewClosedAt = time.Now()
 }
 
 // previewLoadLocal 读本地文件填充预览。读文件与解码在后台 goroutine，
@@ -255,6 +261,11 @@ func (a *App) previewView(c *ui.Context) {
 	t := c.Theme()
 	pv := &a.preview
 	ui.Modal(c, &pv.open, func() {
+		// Modal 打开时 view 层的 Context.Shortcut 一律返回 false（mygo 把
+		// 对话框外的按键屏蔽了），"再按空格关闭"只能在 Modal 内检查
+		if c.Shortcut(0, ui.KeySpace) {
+			a.closePreview()
+		}
 		// 卡片约为窗口的 70%，封顶 960×640
 		w, h := c.Size()
 		w = min(w*0.7, 960)

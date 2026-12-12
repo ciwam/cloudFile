@@ -73,8 +73,9 @@ type App struct {
 	infoEntry *vfs.Info
 
 	// 空格预览（QuickLook 风格）：选中文件按空格弹出，再按空格或 Esc 关闭
-	preview     previewState
-	previewSeq  int // 加载序号：取消过期加载结果
+	preview         previewState
+	previewSeq      int       // 加载序号：取消过期加载结果
+	previewClosedAt time.Time // 上次关闭时刻：空格自动重复防抖
 
 	confirmDeleteAfter bool
 	pendingUploadPaths []string
