@@ -1770,10 +1770,13 @@ func (a *App) transferPanel(c *ui.Context) {
 				ui.Text(c, "暂无传输任务").TextColor(t.TextMuted)
 			})
 		} else {
-			ui.Row(c).Grow(1).Padding(0, 8, 8, 8).Gap(8).Children(func() {
-				for i := range sorted {
-					a.transferCard(c, sorted[i])
-				}
+			// 一行一个任务，纵向滚动
+			ui.Scroll(c).Grow(1).Fill().Padding(0, 8, 8, 8).Children(func() {
+				ui.Column(c).Fill().Gap(4).Children(func() {
+					for i := range sorted {
+						a.transferCard(c, sorted[i])
+					}
+				})
 			})
 		}
 		// 进度 Tab 专属操作
@@ -1787,63 +1790,50 @@ func (a *App) transferPanel(c *ui.Context) {
 	})
 }
 
-// transferCard 底部面板里的单个传输任务卡片（横向排列）。
+// transferCard 底部面板里的单个传输任务行。
 func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
 	t := c.Theme()
 	stateText, stateColor := a.transState(tk, t)
-	ui.Column(c).Width(220).Padding(8, 10).Gap(4).Border(1, t.Border).Background(t.Surface).Children(func() {
-		// 第一行：状态图标 + 文件名
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ic, iconColor := icons.Upload, t.Accent
-			switch {
-			case tk.Kind == "download":
-				ic, iconColor = icons.Download, t.Accent
-			case tk.State == transfer.StateDone:
-				ic, iconColor = icons.Check, t.Success
-			case tk.State == transfer.StateFailed:
-				ic, iconColor = icons.X, t.Danger
-			case tk.State == transfer.StateCanceled:
-				ic, iconColor = icons.Dash, t.TextMuted
-			}
-			ui.Icon(c, ic).Size(14, 14).TextColor(iconColor)
-			ui.Text(c, filepath.Base(tk.Remote)).Grow(1).SingleLine()
-		})
-		// 中间：进度（进行中）或错误信息（失败）
+	ui.Row(c).Fill().Padding(6, 10).Gap(10).AlignItems(ui.Center).Border(1, t.Border).Background(t.Surface).Children(func() {
+		ic, iconColor := icons.Upload, t.Accent
+		switch {
+		case tk.Kind == "download":
+			ic, iconColor = icons.Download, t.Accent
+		case tk.State == transfer.StateDone:
+			ic, iconColor = icons.Check, t.Success
+		case tk.State == transfer.StateFailed:
+			ic, iconColor = icons.X, t.Danger
+		case tk.State == transfer.StateCanceled:
+			ic, iconColor = icons.Dash, t.TextMuted
+		}
+		ui.Icon(c, ic).Size(14, 14).TextColor(iconColor)
+		ui.Text(c, filepath.Base(tk.Remote)).Grow(1).SingleLine()
+		// 进行中：进度条 + 已传/总量 + 速度；失败：错误信息
 		switch tk.State {
 		case transfer.StateRunning, transfer.StateVerifying:
 			if tk.Size > 0 {
 				frac := float64(tk.Done) / float64(tk.Size)
-				ui.Progress(c, frac).Height(4)
-				speed := a.transSpeed(tk)
-				ui.Row(c).Gap(8).Children(func() {
-					ui.Textf(c, "%s / %s", a.fmtSize(tk.Done), a.fmtSize(tk.Size)).FontSize(11).TextColor(t.TextMuted)
-					ui.Spacer(c)
-					if speed != "" {
-						ui.Text(c, speed).FontSize(11).TextColor(t.TextMuted).SingleLine()
-					} else {
-						ui.Textf(c, "%.0f%%", frac*100).FontSize(11).TextColor(t.TextMuted)
-					}
-				})
+				ui.Textf(c, "%s / %s", a.fmtSize(tk.Done), a.fmtSize(tk.Size)).FontSize(11).TextColor(t.TextMuted).SingleLine()
+				ui.Progress(c, frac).Width(120).Height(4)
+				if speed := a.transSpeed(tk); speed != "" {
+					ui.Text(c, speed).FontSize(11).TextColor(t.TextMuted).SingleLine()
+				} else {
+					ui.Textf(c, "%.0f%%", frac*100).FontSize(11).TextColor(t.TextMuted)
+				}
 			} else {
-				ui.Progress(c, -1).Height(4)
+				ui.Progress(c, -1).Width(120).Height(4)
 			}
 		case transfer.StateFailed:
 			if tk.Err != "" {
-				ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Wrap()
+				ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Grow(2).SingleLine()
 			}
-		default:
-			ui.Spacer(c)
 		}
-		// 底行：状态 + 取消按钮
-		ui.Row(c).Gap(8).Children(func() {
-			ui.Text(c, stateText).TextColor(stateColor).FontSize(11).SingleLine()
-			ui.Spacer(c)
-			if tk.State == transfer.StateRunning || tk.State == transfer.StatePending {
-				if ui.Button(c.Key(fmt.Sprintf("cancel-%d", tk.ID)), "取消").Clicked() {
-					a.tq.Cancel(tk.ID)
-				}
+		ui.Text(c, stateText).TextColor(stateColor).FontSize(11).SingleLine()
+		if tk.State == transfer.StateRunning || tk.State == transfer.StatePending {
+			if ui.Button(c.Key(fmt.Sprintf("cancel-%d", tk.ID)), "取消").Clicked() {
+				a.tq.Cancel(tk.ID)
 			}
-		})
+		}
 	})
 }
 
@@ -1905,16 +1895,19 @@ func (a *App) historyPanel(c *ui.Context) {
 				ui.Text(c, "暂无传输记录").TextColor(t.TextMuted)
 			})
 		} else {
-			ui.Row(c).Grow(1).Padding(0, 8, 8, 8).Gap(8).Children(func() {
-				for i := range sorted {
-					a.historyCard(c, sorted[i])
-				}
+			// 一行一条记录，纵向滚动
+			ui.Scroll(c).Grow(1).Fill().Padding(0, 8, 8, 8).Children(func() {
+				ui.Column(c).Fill().Gap(4).Children(func() {
+					for i := range sorted {
+						a.historyCard(c, sorted[i])
+					}
+				})
 			})
 		}
 	})
 }
 
-// historyCard 传输记录里的单条卡片。
+// historyCard 传输记录里的单条行。
 func (a *App) historyCard(c *ui.Context, tk transfer.Task) {
 	t := c.Theme()
 	stateText, stateColor := a.transState(tk, t)
@@ -1922,45 +1915,35 @@ func (a *App) historyCard(c *ui.Context, tk transfer.Task) {
 	if when.IsZero() {
 		when = time.Now()
 	}
-	ui.Column(c).Width(220).Padding(8, 10).Gap(4).Border(1, t.Border).Background(t.Surface).Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ic, iconColor := icons.Upload, t.Accent
-			switch {
-			case tk.Kind == "download":
-				ic, iconColor = icons.Download, t.Accent
-			case tk.State == transfer.StateDone:
-				ic, iconColor = icons.Check, t.Success
-			case tk.State == transfer.StateFailed:
-				ic, iconColor = icons.X, t.Danger
-			case tk.State == transfer.StateCanceled:
-				ic, iconColor = icons.Dash, t.TextMuted
-			}
-			ui.Icon(c, ic).Size(14, 14).TextColor(iconColor)
-			name := filepath.Base(tk.Remote)
-			if tk.Kind == "upload" {
-				name = filepath.Base(tk.Local)
-			}
-			ui.Text(c, name).Grow(1).SingleLine()
-		})
-		if tk.State == transfer.StateFailed && tk.Err != "" {
-			ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Wrap()
-		} else {
-			ui.Row(c).Gap(8).Children(func() {
-				if tk.Size > 0 {
-					ui.Text(c, a.fmtSize(tk.Size)).FontSize(11).TextColor(t.TextMuted)
-				}
-				ui.Spacer(c)
-			})
+	ui.Row(c).Fill().Padding(6, 10).Gap(10).AlignItems(ui.Center).Border(1, t.Border).Background(t.Surface).Children(func() {
+		ic, iconColor := icons.Upload, t.Accent
+		switch {
+		case tk.Kind == "download":
+			ic, iconColor = icons.Download, t.Accent
+		case tk.State == transfer.StateDone:
+			ic, iconColor = icons.Check, t.Success
+		case tk.State == transfer.StateFailed:
+			ic, iconColor = icons.X, t.Danger
+		case tk.State == transfer.StateCanceled:
+			ic, iconColor = icons.Dash, t.TextMuted
 		}
-		ui.Row(c).Gap(8).Children(func() {
-			ui.Textf(c, "%s %s", stateText, when.Format("15:04")).FontSize(11).TextColor(stateColor).SingleLine()
-			ui.Spacer(c)
-			dir := "→ 云端"
-			if tk.Kind == "download" {
-				dir = "→ 本地"
-			}
-			ui.Text(c, dir).FontSize(11).TextColor(t.TextMuted).SingleLine()
-		})
+		ui.Icon(c, ic).Size(14, 14).TextColor(iconColor)
+		name := filepath.Base(tk.Remote)
+		if tk.Kind == "upload" {
+			name = filepath.Base(tk.Local)
+		}
+		ui.Text(c, name).Grow(1).SingleLine()
+		if tk.State == transfer.StateFailed && tk.Err != "" {
+			ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Grow(2).SingleLine()
+		} else if tk.Size > 0 {
+			ui.Text(c, a.fmtSize(tk.Size)).FontSize(11).TextColor(t.TextMuted)
+		}
+		dir := "→ 云端"
+		if tk.Kind == "download" {
+			dir = "→ 本地"
+		}
+		ui.Text(c, dir).FontSize(11).TextColor(t.TextMuted).SingleLine()
+		ui.Textf(c, "%s %s", stateText, when.Format("15:04")).FontSize(11).TextColor(stateColor).SingleLine()
 	})
 }
 
