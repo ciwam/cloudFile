@@ -100,6 +100,8 @@ type App struct {
 	idxCancel   context.CancelFunc
 	idxNeedStop bool // 已请求取消，goroutine 尚未退出（期间按钮置灰）
 
+	panelHeight float32 // 底部面板高度（SplitVertical 分隔条可拖动）
+
 	mu sync.Mutex
 }
 
@@ -115,7 +117,7 @@ const (
 )
 
 func New(fs vfs.FS, store *cache.Store) *App {
-	a := &App{fs: fs, store: store, tq: transfer.NewQueue()}
+	a := &App{fs: fs, store: store, tq: transfer.NewQueue(), panelHeight: 180}
 	a.local = &pane{side: "local", cwd: strings.TrimPrefix(mustHome(), "/")}
 	a.cloud = &pane{side: "cloud", cwd: "."}
 	return a
@@ -912,24 +914,33 @@ func (a *App) verifyDirOnce(ctx context.Context, dir string) (adds, dels int, er
 // ---------- 视图 ----------
 
 func (a *App) view(c *ui.Context) {
-	ui.Column(c).Fill().Children(func() {
-		a.toolbar(c)
+	a.toolbar(c)
+	// 底部面板（传输/记录/索引）用 SplitVertical：first 是双栏区，second 是
+	// 面板，分隔条可拖动调整面板高度（*size 为面板高度，DIP）
+	if a.showTrans {
+		ui.SplitVertical(c, &a.panelHeight,
+			func() {
+				ui.Row(c).Grow(1).Children(func() {
+					a.paneView(c, a.local, "本地文件", icons.Disk)
+					a.paneView(c, a.cloud, "123 网盘", icons.Cloud)
+				})
+			},
+			func() {
+				switch a.transTab {
+				case 1:
+					a.historyPanel(c)
+				case 2:
+					a.indexPanel(c)
+				default:
+					a.transferPanel(c)
+				}
+			}).Fill()
+	} else {
 		ui.Row(c).Grow(1).Children(func() {
 			a.paneView(c, a.local, "本地文件", icons.Disk)
 			a.paneView(c, a.cloud, "123 网盘", icons.Cloud)
 		})
-		// 传输面板停靠在窗口底部（进度/记录/索引三个 Tab），工具栏"传输"按钮切换显示/隐藏
-		if a.showTrans {
-			switch a.transTab {
-			case 1:
-				a.historyPanel(c)
-			case 2:
-				a.indexPanel(c)
-			default:
-				a.transferPanel(c)
-			}
-		}
-	})
+	}
 	a.dialogs(c)
 }
 
@@ -1433,7 +1444,7 @@ func (a *App) transferPanel(c *ui.Context) {
 	copy(sorted, tasks)
 	sort.SliceStable(sorted, func(i, j int) bool { return rank(sorted[i]) < rank(sorted[j]) })
 
-	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
+	ui.Column(c).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
 		// 标题栏：进度/记录 Tab + 状态 + 关闭
 		ui.Row(c).Padding(8, 14).Gap(10).Children(func() {
 			if a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
@@ -1580,7 +1591,7 @@ func (a *App) historyPanel(c *ui.Context) {
 		return timeOf(sorted[i]).After(timeOf(sorted[j]))
 	})
 
-	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
+	ui.Column(c).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
 		ui.Row(c).Padding(8, 14).Gap(10).Children(func() {
 			if a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
 				a.transTab != 0 && ui.Button(c.Key("tab-progress"), "进度").Clicked() {
@@ -1676,7 +1687,7 @@ func searchPlaceholder(side string) string {
 func (a *App) indexPanel(c *ui.Context) {
 	t := c.Theme()
 	last := a.store.LastIndexed(context.Background())
-	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
+	ui.Column(c).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
 		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
 			if a.idxRunning {
 				ui.Spinner(c)
