@@ -56,3 +56,31 @@ Content: ui.View(func(c *ui.Context) {
 `refreshPane` 的 `snapshotCwd` 仍读到旧目录，异步加载结果回来后与
 已更新的 cwd 比对不符而被丢弃——表现为"进了目录但列表不刷新"。
 应在调用点（主线程帧内）直接赋值。
+
+## 4. cell.Clicked() 在 Table 行上永远不触发（2026-12）
+
+**现象**：在 Table 的 cell builder 里调 `cell.Clicked()` 想检测行点击，
+永远返回 false，但行确实被选中了。
+
+**根因**：Table 的点击被行元素内建消费用于选中（`ui/list.go` 的
+`listRowValueInput`），click 计数记在行 state 上，cell 的 `st.clicks`
+是 0。headless Tester 模拟点击一次确认（见 docs/UI-DEBUG-WORKFLOW.md）。
+
+**正确做法**：要"选择变化"信号，直接比较行号（`sel != p.selected`，
+构建后从 `tableState.Selected` 指针读回再比）；要"行被点"信号用
+`cell.RowDoubleClicked()`（读行级状态，不要求 cell 自身被点）。
+
+## 5. 条件包裹容器会让 mygo 视作子树重建，键盘移动丢帧（2026-12）
+
+**现象**：表格有时包在 `ui.Themed` 里、有时直接构建（同一位置二选一），
+连续按 ↑↓ 移动选中会丢帧——按两下只动一下。
+
+**根因**：元素树结构帧间不一致（有壳/无壳），mygo 把表格当成被替换
+重建，ListState 的按键序列状态丢失。与坑 1 同族：ListState 及其宿主
+树都必须帧间稳定。
+
+**正确做法**：壳恒定存在，只换内容——`ui.Themed(c, nil)` 就是普通
+Column，nil 主题不切换任何颜色。
+
+**延伸**：`PointerPosition()` 会设 `flagTrackPointer`，指针移动强制
+重建，可借此实现"鼠标动了就退出某状态"，但必须在同一元素上每帧调用。
