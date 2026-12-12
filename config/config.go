@@ -25,6 +25,9 @@ type Config struct {
 	DeleteAfterUpload bool `json:"delete_after_upload"`
 	// 上传确认框
 	ConfirmDelete bool `json:"confirm_delete"`
+	// MCP：允许 AI 代理通过本地 MCP 服务连接
+	MCPEnabled bool `json:"mcp_enabled"`
+	MCPPort    int  `json:"mcp_port"`
 }
 
 // Default 默认配置。
@@ -36,6 +39,8 @@ func Default() *Config {
 		TempFileDays:        7,
 		DeleteAfterUpload:   false,
 		ConfirmDelete:       true,
+		MCPEnabled:          false,
+		MCPPort:             27879,
 	}
 }
 
@@ -64,6 +69,9 @@ func Load() (*Config, error) {
 	}
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("解析配置 %s: %w", path(), err)
+	}
+	if cfg.MCPPort <= 0 {
+		cfg.MCPPort = 27879
 	}
 	return cfg, nil
 }

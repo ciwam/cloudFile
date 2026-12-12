@@ -16,6 +16,7 @@ import (
 
 	"github.com/wangs/cloudFile/cache"
 	"github.com/wangs/cloudFile/config"
+	"github.com/wangs/cloudFile/mcp"
 	"github.com/wangs/cloudFile/temp"
 	"github.com/wangs/cloudFile/transfer"
 	"github.com/wangs/cloudFile/vfs"
@@ -57,6 +58,11 @@ type App struct {
 
 	showTrans bool
 
+	// MCP 服务端（扩展 → AI）
+	mcpSrv      *mcp.Server
+	showMCPSet  bool   // 设置对话框开关
+	mcpPortText string // 端口输入框草稿
+
 	mu sync.Mutex
 }
 
@@ -75,7 +81,9 @@ func Run(fs vfs.FS, store *cache.Store) error {
 		cfg = config.Default()
 	}
 	a.cfg = cfg
+	a.mcpPortText = fmt.Sprintf("%d", cfg.MCPPort)
 	a.wireTransferCallbacks()
+	a.wireMCP(cfg)
 	temp.Cleanup(cfg.TempFileDays) // 启动时清崩溃残留与过期临时文件
 	defer temp.CleanupAll()        // 退出清空
 	mygo.App.WhenReady(func() {
@@ -115,6 +123,153 @@ func (a *App) wireTransferCallbacks() {
 
 func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "[cloudFile] "+format+"\n", args...)
+}
+
+// wireMCP 创建 MCP 服务端并按配置启动（扩展 → AI → 通过 MCP 连接的代理）。
+func (a *App) wireMCP(cfg *config.Config) {
+	a.tq.SetFS(a.fs) // MCP 下载走传输队列，fs 需在启动时就位
+	a.mcpSrv = &mcp.Server{
+		ListDir:  a.mcpListDir,
+		GetInfo:  a.mcpGetInfo,
+		Upload:   a.mcpUpload,
+		Download: a.mcpDownload,
+		Delete:   a.mcpDelete,
+		Mkdir:    a.mcpMkdir,
+		Search:   a.mcpSearch,
+	}
+	if cfg.MCPEnabled {
+		if err := a.mcpSrv.SetEnabled(true, cfg.MCPPort); err != nil {
+			logf("MCP 启动失败: %v", err)
+		}
+	}
+}
+
+// ---------- MCP 工具实现（复用 vfs + cache，供 AI 代理调用） ----------
+
+func (a *App) mcpListDir(path string) (any, error) {
+	ctx := context.Background()
+	entries, ok, err := a.store.List(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if !ok { // 缓存未命中，回源云端
+		entries, err = a.fs.List(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			_ = a.store.Put(ctx, e)
+		}
+	}
+	return entries, nil
+}
+
+func (a *App) mcpGetInfo(path string) (any, error) {
+	return a.fs.Stat(context.Background(), path)
+}
+
+func (a *App) mcpUpload(remotePath, localPath string) (any, error) {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	info, err := a.fs.Put(context.Background(), remotePath, f, st.Size(), vfs.ConflictOverwrite)
+	if err != nil {
+		return nil, err
+	}
+	name := filepath.Base(remotePath)
+	if info == nil {
+		info = &vfs.Info{Path: remotePath, Name: name, Size: st.Size(), ModTime: time.Now()}
+	}
+	_ = a.store.Put(context.Background(), *info)
+	a.win.Update(func() { a.refreshPane(a.cloud) })
+	return info, nil
+}
+
+func (a *App) mcpDownload(remotePath, destPath string) (any, error) {
+	st, err := a.fs.Stat(context.Background(), remotePath)
+	if err != nil {
+		return nil, err
+	}
+	if st.IsDir {
+		return nil, fmt.Errorf("%s 是目录，仅支持下载文件", remotePath)
+	}
+	// 复用传输队列：走 CDN 截断重试 + 完成回调（自动同步本地栏）
+	done := make(chan error, 1)
+	a.win.Update(func() {
+		tk := a.tq.EnqueueDownload(remotePath, destPath, st.Size)
+		go func() {
+			for range 600 { // 最多等 5 分钟
+				time.Sleep(500 * time.Millisecond)
+				for _, t := range a.tq.Tasks() {
+					if t.ID == tk.ID {
+						switch t.State {
+						case transfer.StateDone:
+							done <- nil
+							return
+						case transfer.StateFailed, transfer.StateCanceled:
+							if t.Err != "" {
+								done <- fmt.Errorf("%s", t.Err)
+							} else {
+								done <- fmt.Errorf("下载失败")
+							}
+							return
+						}
+					}
+				}
+			}
+			done <- fmt.Errorf("下载超时")
+		}()
+	})
+	if err := <-done; err != nil {
+		return nil, err
+	}
+	return map[string]any{"local_path": destPath, "size": st.Size}, nil
+}
+
+func (a *App) mcpDelete(path string) (any, error) {
+	if err := a.fs.Delete(context.Background(), path); err != nil {
+		return nil, err
+	}
+	_ = a.store.Delete(context.Background(), path)
+	a.win.Update(func() { a.refreshPane(a.cloud) })
+	return map[string]any{"deleted": path}, nil
+}
+
+func (a *App) mcpMkdir(path string) (any, error) {
+	if err := a.fs.MkdirAll(context.Background(), path); err != nil {
+		return nil, err
+	}
+	_ = a.store.Put(context.Background(), vfs.Info{Path: path, Name: filepath.Base(path), IsDir: true, ModTime: time.Now()})
+	a.win.Update(func() { a.refreshPane(a.cloud) })
+	return map[string]any{"created": path}, nil
+}
+
+func (a *App) mcpSearch(query string) (any, error) {
+	return a.store.Search(context.Background(), query)
+}
+
+// saveMCPSettings 应用 MCP 设置：即时开关/换端口生效，并持久化配置。
+func (a *App) saveMCPSettings() {
+	port := 0
+	_, _ = fmt.Sscanf(strings.TrimSpace(a.mcpPortText), "%d", &port)
+	if port < 1024 || port > 65535 {
+		port = 27879
+	}
+	a.cfg.MCPPort = port
+	if err := a.mcpSrv.SetEnabled(a.cfg.MCPEnabled, port); err != nil {
+		logf("MCP 应用设置失败: %v", err)
+	}
+	if err := a.cfg.Save(); err != nil {
+		logf("配置保存失败: %v", err)
+	}
+	a.showMCPSet = false
+	a.win.Update(func() {})
 }
 
 func mustHome() string {
@@ -343,6 +498,10 @@ func (a *App) toolbar(c *ui.Context) {
 	ui.Toolbar(c, func() {
 		if ui.Button(c.Key("trans-toggle"), "传输").Clicked() {
 			a.showTrans = !a.showTrans
+		}
+		if ui.Button(c.Key("settings"), "设置").Clicked() {
+			a.mcpPortText = fmt.Sprintf("%d", a.cfg.MCPPort)
+			a.win.Update(func() { a.showMCPSet = true })
 		}
 		ui.Spacer(c)
 		ui.Textf(c, "本地 ⇄ 123 网盘").TextColor(c.Theme().TextMuted)
@@ -1000,6 +1159,42 @@ func (a *App) dialogs(c *ui.Context) {
 			if ui.PrimaryButton(c, "仅下载").Clicked() {
 				a.confirmMigrate = false
 				a.startMigrate(false)
+			}
+		})
+	})
+	// 设置：扩展 → AI → 通过 MCP 连接的代理
+	ui.Modal(c, &a.showMCPSet, func() {
+		t := c.Theme()
+		ui.Text(c, "设置 — 扩展").Bold()
+		ui.Text(c, "AI").Bold().Padding(8, 0, 0, 0)
+		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Row(c).Gap(6).Children(func() {
+					ui.Text(c, "通过 MCP 连接的代理")
+					b := ui.Text(c, "?").TextColor(t.TextMuted)
+					ui.TooltipBase(c, b, func(tip ui.Element) {
+						tip.Children(func() {
+							ui.Text(c, "允许本机上的 AI 代理（如 Claude、Cursor）通过 MCP 访问你的网盘文件。").Wrap()
+							ui.Text(c, "仅监听 127.0.0.1，并使用每次启动重新生成的会话令牌。").Wrap()
+						})
+					})
+				})
+				ui.Text(c, "开启后，AI 代理可以通过本地 MCP 接口浏览和传输文件。").TextColor(t.TextMuted).Wrap()
+			})
+			ui.Switch(c, &a.cfg.MCPEnabled)
+		})
+		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
+			ui.Text(c, "端口")
+			tin := ui.TextInput(c, &a.mcpPortText).Grow(1)
+			_ = tin
+			ui.Spacer(c)
+		})
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.Button(c, "取消").Clicked() {
+				a.showMCPSet = false
+			}
+			if ui.PrimaryButton(c, "保存").Clicked() {
+				a.saveMCPSettings()
 			}
 		})
 	})

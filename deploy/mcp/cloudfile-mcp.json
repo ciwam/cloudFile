@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "cloudFile": {
+      "url": "http://127.0.0.1:27879/mcp",
+      "headers": {
+        "Mcp-Session-Id": "<运行 cat ~/Library/Caches/cloudFile/mcp-token 取得>"
+      }
+    }
+  }
+}
