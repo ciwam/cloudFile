@@ -29,8 +29,6 @@ func (a *App) uploadLocalPaths(paths []string) {
 // downloadToPane 把云端路径下载到本地栏当前目录。
 func (a *App) downloadToPane(remotePaths []string) {
 	destBase := localPath(a.local.cwd)
-	a.tq.SetFS(a.fs)
-	a.tq.SetOnChange(func() { a.win.Invalidate() })
 	for _, remote := range remotePaths {
 		var info *vfs.Info
 		for i := range a.cloud.entries {
@@ -184,18 +182,45 @@ func (a *App) confirmDeleteAfterUpload() {
 	}
 	base := a.cloud.cwd
 	batch := a.tq.NextBatchID()
-	for _, p := range a.pendingUploadPaths {
-		a.uploadPathBatch(p, base, batch)
+	pending := append([]string{}, a.pendingUploadPaths...)
+	for _, p := range pending {
+		a.uploadPathBatch(p, base, batch, true) // 此路径即"上传并删本地"确认后的批量上传
 	}
 	a.pendingUploadPaths = nil
+	a.uploadAndDeleteAwait(batch, pending)
+}
+
+// uploadAndDeleteAwait 登记批次完成回调：失败提示并保留本地；成功则刷新
+// 云端栏，并等本地副本（队列异步移入废纸篓）从磁盘消失后刷新本地栏——
+// 否则刷新时文件还在，界面显示旧状态。确认对话框与行菜单两条路径共用。
+func (a *App) uploadAndDeleteAwait(batch int, localPaths []string) {
 	a.tq.SetBatchCompletion(batch, func(failed int) {
 		if failed > 0 {
 			a.win.Update(func() {
 				a.cloud.loadErr = fmt.Sprintf("上传批次有 %d 个失败，本地文件已全部保留", failed)
 			})
-		} else {
-			a.win.Update(func() { a.refreshPane(a.cloud) })
+			return
 		}
+		a.win.Update(func() { a.refreshPane(a.cloud) })
+		win := a.win
+		go func() {
+			deadline := time.Now().Add(time.Minute)
+			for time.Now().Before(deadline) {
+				gone := true
+				for _, p := range localPaths {
+					if _, err := os.Stat(p); err == nil {
+						gone = false
+						break
+					}
+				}
+				if gone {
+					win.Update(func() { a.refreshPane(a.local) })
+					return
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			win.Update(func() { a.refreshPane(a.local) }) // 超时也刷新兜底
+		}()
 	})
 }
 
@@ -204,8 +229,8 @@ func (a *App) uploadPath(localPath, remoteBase string, deleteAfter bool) {
 	a.uploadPathBatch(localPath, remoteBase, 0, deleteAfter)
 }
 
-func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAfter ...bool) {
-	del := len(deleteAfter) > 0 && deleteAfter[0]
+func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAfter bool) {
+	del := deleteAfter
 	info, err := os.Stat(localPath)
 	if err != nil {
 		return
@@ -224,8 +249,6 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 		}
 		return
 	}
-	a.tq.SetFS(a.fs)
-	a.tq.SetOnChange(func() { a.win.Invalidate() })
 	a.tq.EnqueueUploadBatch(localPath, remote, info.Size(), vfs.ConflictRename, del, batch)
 }
 
@@ -244,8 +267,6 @@ func (a *App) downloadTree(remote, dest string) {
 			a.downloadTreeAt(it.Path, filepath.Join(destDir, name))
 			continue
 		}
-		a.tq.SetFS(a.fs)
-		a.tq.SetOnChange(func() { a.win.Invalidate() })
 		a.tq.EnqueueDownload(it.Path, filepath.Join(destDir, name), it.Size)
 	}
 }
@@ -262,8 +283,6 @@ func (a *App) downloadTreeAt(remote, destDir string) {
 			a.downloadTreeAt(it.Path, filepath.Join(destDir, name))
 			continue
 		}
-		a.tq.SetFS(a.fs)
-		a.tq.SetOnChange(func() { a.win.Invalidate() })
 		a.tq.EnqueueDownload(it.Path, filepath.Join(destDir, name), it.Size)
 	}
 }

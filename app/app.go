@@ -148,7 +148,10 @@ func Run(fs vfs.FS, store *cache.Store) error {
 
 // wireTransferCallbacks 任务终态回调：上传成功写穿云端缓存并刷新云端栏，
 // 下载成功刷新本地栏（不阻塞传输 goroutine）；终态任务记入传输记录。
+// SetFS/SetOnChange 在这里一次性接好——任务入队点不再重复设置。
 func (a *App) wireTransferCallbacks() {
+	a.tq.SetFS(a.fs)
+	a.tq.SetOnChange(func() { a.win.Invalidate() })
 	a.tq.SetOnTaskDone(func(tk transfer.Task) {
 		a.win.Update(func() {
 			// 记入传输历史（最新在前，上限 200 条）
@@ -182,7 +185,6 @@ func logf(format string, args ...any) {
 
 // wireMCP 创建 MCP 服务端并按配置启动（扩展 → AI → 通过 MCP 连接的代理）。
 func (a *App) wireMCP(cfg *config.Config) {
-	a.tq.SetFS(a.fs) // MCP 下载走传输队列，fs 需在启动时就位
 	a.mcpSrv = &mcp.Server{
 		ListDir:  a.mcpListDir,
 		GetInfo:  a.mcpGetInfo,

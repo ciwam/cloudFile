@@ -66,9 +66,15 @@ func (a *App) rowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 		a.showTrans = true
 	}).Icon(icons.MenuUpload)
 	item("上传并删本地", func() {
+		// 走批次：全成功才删本地副本，完成后云端/本地栏各自刷新
+		// （uploadAndDeleteAwait 实现等待与刷新，确认对话框路径共用）
+		batch := a.tq.NextBatchID()
+		var locals []string
 		for _, e := range es {
-			a.uploadPath(localPath(e.Path), a.cloud.cwd, true)
+			locals = append(locals, localPath(e.Path))
+			a.uploadPathBatch(localPath(e.Path), a.cloud.cwd, batch, true)
 		}
+		a.uploadAndDeleteAwait(batch, locals)
 		a.showTrans = true
 	}).Icon(icons.MenuUpload)
 	m.Separator()
