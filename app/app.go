@@ -660,7 +660,7 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		return name
 	}
 	openRow := -1
-	if ui.Table(c, state, cols, n, func(row, col int) {
+	table := ui.Table(c, state, cols, n, func(row, col int) {
 		e := entries[row]
 		// 双击在行上直接触发打开（不依赖选中状态，避免双击先选中、
 		// 下一帧才提交导致的"要点两次"）；右键菜单挂在单元格上
@@ -685,7 +685,10 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		if cell.RowDoubleClicked() {
 			openRow = row
 		}
-	}).Grow(1).Fill().Submitted() {
+	}).Grow(1).Fill()
+	// 右键空白处（未落在行上）也弹菜单：按当前目录操作
+	table.ContextMenu(func(m *ui.Menu) { a.blankMenuItems(m, p) })
+	if table.Submitted() {
 		openRow = sel
 	}
 	if sel != p.selected {
@@ -784,6 +787,35 @@ func (a *App) cloudMenuItems(m *ui.Menu, e vfs.Info) {
 		ie := e
 		a.win.Update(func() { a.infoEntry = &ie; a.showInfo = true })
 	})
+}
+
+// blankMenuItems 右键空白处（未选中任何行）的菜单：按当前目录操作。
+func (a *App) blankMenuItems(m *ui.Menu, p *pane) {
+	if p.side == "local" {
+		if m.Item("上传文件到云端").Chosen() {
+			a.pickAndUpload(false, false)
+		}
+		if m.Item("上传文件夹到云端").Chosen() {
+			a.pickAndUpload(true, false)
+		}
+		if m.Item("上传并删本地…").Chosen() {
+			a.pickAndUpload(false, true)
+		}
+	} else {
+		if m.Item("新建文件夹").Chosen() {
+			a.win.Update(func() { a.newDir, a.newDirName = true, "" })
+		}
+		if m.Item("上传文件到当前目录").Chosen() {
+			a.pickAndUpload(false, false)
+		}
+	}
+	m.Separator()
+	if m.Item("刷新").Chosen() {
+		a.refreshPane(p)
+		if p.side == "cloud" {
+			a.verifyDirAsync(p.cwd)
+		}
+	}
 }
 
 // trashLocalEntry 把本地条目移入废纸篓并刷新本地栏。
