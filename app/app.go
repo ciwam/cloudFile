@@ -738,11 +738,6 @@ func (a *App) localMenuItems(m *ui.Menu, e vfs.Info) {
 			fn()
 		}
 	}
-	if e.IsDir {
-		item("打开", func() { a.navigatePane(a.local, e.Path) })
-	} else {
-		item("打开", func() { a.openLocalFile(e.Path) })
-	}
 	item("上传到云端", func() {
 		a.uploadPath(localPath(e.Path), a.cloud.cwd, false)
 		a.showTrans = true
