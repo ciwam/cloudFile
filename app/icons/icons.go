@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -54,23 +55,64 @@ var xRaw []byte
 //go:embed dash.svg
 var dashRaw []byte
 
+//go:embed info.svg
+var infoRaw []byte
+
+//go:embed edit.svg
+var editRaw []byte
+
+//go:embed folder-plus.svg
+var folderPlusRaw []byte
+
+//go:embed folder-minus.svg
+var folderMinusRaw []byte
+
+//go:embed finder.svg
+var finderRaw []byte
+
 // 通用图标（currentColor）。
 var (
-	Folder   = must(folderRaw)
-	File     = must(fileRaw)
-	Cloud    = must(cloudRaw)
-	Disk     = must(diskRaw)
-	Upload   = must(uploadRaw)
-	Download = must(downloadRaw)
-	Refresh  = must(refreshRaw)
-	Up       = must(upRaw)
-	Gear     = must(gearRaw)
-	Clock    = must(clockRaw)
-	Trash    = must(trashRaw)
-	Check    = must(checkRaw)
-	X        = must(xRaw)
-	Dash     = must(dashRaw)
+	Folder      = must(folderRaw)
+	File        = must(fileRaw)
+	Cloud       = must(cloudRaw)
+	Disk        = must(diskRaw)
+	Upload      = must(uploadRaw)
+	Download    = must(downloadRaw)
+	Refresh     = must(refreshRaw)
+	Up          = must(upRaw)
+	Gear        = must(gearRaw)
+	Clock       = must(clockRaw)
+	Trash       = must(trashRaw)
+	Check       = must(checkRaw)
+	X           = must(xRaw)
+	Dash        = must(dashRaw)
+	Info        = must(infoRaw)
+	Edit        = must(editRaw)
+	FolderPlus  = must(folderPlusRaw)
+	FolderMinus = must(folderMinusRaw)
+	Finder      = must(finderRaw)
 )
+
+// 菜单项图标（template，跟随文字色/高亮色；"make each once"——包级初始化一次）。
+var (
+	MenuUpload     = mustMenuIcon(uploadRaw)
+	MenuTrash      = mustMenuIcon(trashRaw)
+	MenuDownload   = mustMenuIcon(downloadRaw)
+	MenuRefresh    = mustMenuIcon(refreshRaw)
+	MenuInfo       = mustMenuIcon(infoRaw)
+	MenuEdit       = mustMenuIcon(editRaw)
+	MenuFolder     = mustMenuIcon(folderRaw)
+	MenuFolderPlus = mustMenuIcon(folderPlusRaw)
+	MenuFinder     = mustMenuIcon(finderRaw)
+)
+
+func mustMenuIcon(b []byte) *mygo.MenuIcon {
+	ic, err := mygo.NewMenuIconSVG(must(b), true)
+	if err != nil {
+		panic("icons: " + err.Error())
+	}
+	return ic
+}
 
 //go:embed material
 var materialFS embed.FS

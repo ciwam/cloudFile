@@ -1207,7 +1207,7 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 				ui.Text(c, e.ModTime.Format("2006-01-02 15:04")).SingleLine()
 			}
 		})
-		a.rowContextMenu(cell, p, e)
+		a.rowContextMenu(c, cell, p, e)
 		if cell.RowDoubleClicked() {
 			openRow = row
 		}
@@ -1215,7 +1215,7 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 	// 右键空白处（未落在行 cell 上）也弹菜单：有多选时弹行菜单（批量
 	// 操作选中项，Finder 习惯——选中块内列间空白也按行处理），否则按
 	// 当前目录操作
-	table.ContextMenu(func(m *ui.Menu) {
+	table.PopoverMenu(func(m *ui.Menu) {
 		if es := p.chosenEntries(entries); len(es) > 0 {
 			rp := closurePane{p, es[len(es)-1]}
 			if p.side == "local" {
@@ -1226,7 +1226,7 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 			return
 		}
 		a.blankMenuItems(m, p)
-	})
+	}, a.menuLook(c))
 	if table.Submitted() {
 		openRow = sel
 	}
@@ -1272,14 +1272,29 @@ func (p *pane) chosenEntries(entries []vfs.Info) []vfs.Info {
 	return out
 }
 
+// menuLook 自绘右键菜单的样式（PopoverMenu）：比系统菜单更圆润现代的
+// 面板与行。t 在菜单构建时捕获，每帧重建，主题切换后自然跟随。
+func (a *App) menuLook(c *ui.Context) ui.PopoverMenuOptions {
+	t := c.Theme()
+	return ui.PopoverMenuOptions{
+		Panel: func(panel ui.Element) {
+			panel.Background(t.Background).Border(1, t.Border).Radius(12).
+				Padding(4).NoShadow().Shadow(0, 10, 34, 0, ui.RGBA(0, 0, 0, 0.22))
+		},
+		Item: func(item ui.Element) {
+			item.Radius(8).Padding(4, 10)
+		},
+	}
+}
+
 // rowContextMenu 给行单元格挂右键菜单。本地栏：上传/上传并删本地/
 // 在 Finder 中显示/移到废纸篓/显示简介；云端栏：下载/重命名/删除/
 // 详细信息。多选（Cmd 点击、Shift 点击）时批量操作。
-func (a *App) rowContextMenu(cell ui.Element, p *pane, e vfs.Info) {
+func (a *App) rowContextMenu(c *ui.Context, cell ui.Element, p *pane, e vfs.Info) {
 	if p.side == "local" {
-		cell.ContextMenu(func(m *ui.Menu) { a.rowMenu(closurePane{p, e}, m) })
+		cell.PopoverMenu(func(m *ui.Menu) { a.rowMenu(closurePane{p, e}, m) }, a.menuLook(c))
 	} else {
-		cell.ContextMenu(func(m *ui.Menu) { a.cloudRowMenu(closurePane{p, e}, m) })
+		cell.PopoverMenu(func(m *ui.Menu) { a.cloudRowMenu(closurePane{p, e}, m) }, a.menuLook(c))
 	}
 }
 
@@ -1289,40 +1304,42 @@ func (a *App) rowMenu(rp closurePane, m *ui.Menu) {
 	a.retargetMenu(p, e)
 	es := p.chosenEntries(p.entries)
 	names := entryNames(es)
-	item := func(label string, fn func()) {
-		if m.Item(label).Chosen() {
+	item := func(label string, fn func()) *ui.MenuItem {
+		it := m.Item(label)
+		if it.Chosen() {
 			logf("[menu] chosen %q for %v", label, names)
 			fn()
 		}
+		return it
 	}
 	item("上传到云端", func() {
 		for _, e := range es {
 			a.uploadPath(localPath(e.Path), a.cloud.cwd, false)
 		}
 		a.showTrans = true
-	})
+	}).Icon(icons.MenuUpload)
 	item("上传并删本地", func() {
 		for _, e := range es {
 			a.uploadPath(localPath(e.Path), a.cloud.cwd, true)
 		}
 		a.showTrans = true
-	})
+	}).Icon(icons.MenuUpload)
 	m.Separator()
 	item("在 Finder 中显示", func() {
 		if len(es) > 0 {
 			mygo.Shell.OpenPath(filepath.Dir(localPath(es[0].Path)))
 		}
-	})
+	}).Icon(icons.MenuFinder)
 	item("移到废纸篓", func() {
 		for _, e := range es {
 			a.trashLocalEntry(e)
 		}
-	})
+	}).Icon(icons.MenuTrash).Danger()
 	m.Separator()
 	item("显示简介", func() {
 		e := es[len(es)-1]
 		a.win.Update(func() { a.infoEntry = &e; a.showInfo = true })
-	})
+	}).Icon(icons.MenuInfo)
 }
 
 // cloudRowMenu 云端栏行右键菜单（多选时批量；重命名/详细信息只在单选时给）。
@@ -1331,32 +1348,34 @@ func (a *App) cloudRowMenu(rp closurePane, m *ui.Menu) {
 	a.retargetMenu(p, e)
 	es := p.chosenEntries(p.entries)
 	names := entryNames(es)
-	item := func(label string, fn func()) {
-		if m.Item(label).Chosen() {
+	item := func(label string, fn func()) *ui.MenuItem {
+		it := m.Item(label)
+		if it.Chosen() {
 			logf("[menu] chosen %q for %v", label, names)
 			fn()
 		}
+		return it
 	}
 	item("下载", func() {
 		for _, e := range es {
 			a.migratePaths = append(a.migratePaths, e.Path)
 		}
 		a.confirmMigrate = true
-	})
+	}).Icon(icons.MenuDownload)
 	m.Separator()
 	if len(es) == 1 {
-		item("重命名…", func() { a.renameMode, a.renameName = true, es[0].Name })
+		item("重命名…", func() { a.renameMode, a.renameName = true, es[0].Name }).Icon(icons.MenuEdit)
 	}
 	item("删除", func() {
 		for _, e := range es {
 			a.deleteCloudEntry(e)
 		}
-	})
+	}).Icon(icons.MenuTrash).Danger()
 	m.Separator()
 	item("详细信息", func() {
 		e := es[len(es)-1]
 		a.win.Update(func() { a.infoEntry = &e; a.showInfo = true })
-	})
+	}).Icon(icons.MenuInfo)
 }
 
 // retargetMenu 右键一个未选中的行时改选它（Finder 习惯）。mygo 的
@@ -1392,25 +1411,25 @@ func entryNames(es []vfs.Info) []string {
 // blankMenuItems 右键空白处（未选中任何行）的菜单：按当前目录操作。
 func (a *App) blankMenuItems(m *ui.Menu, p *pane) {
 	if p.side == "local" {
-		if m.Item("上传文件到云端").Chosen() {
+		if m.Item("上传文件到云端").Icon(icons.MenuUpload).Chosen() {
 			a.pickAndUpload(false, false)
 		}
-		if m.Item("上传文件夹到云端").Chosen() {
+		if m.Item("上传文件夹到云端").Icon(icons.MenuFolder).Chosen() {
 			a.pickAndUpload(true, false)
 		}
-		if m.Item("上传并删本地…").Chosen() {
+		if m.Item("上传并删本地…").Icon(icons.MenuUpload).Chosen() {
 			a.pickAndUpload(false, true)
 		}
 	} else {
-		if m.Item("新建文件夹").Chosen() {
+		if m.Item("新建文件夹").Icon(icons.MenuFolderPlus).Chosen() {
 			a.win.Update(func() { a.newDir, a.newDirName = true, "" })
 		}
-		if m.Item("上传文件到当前目录").Chosen() {
+		if m.Item("上传文件到当前目录").Icon(icons.MenuUpload).Chosen() {
 			a.pickAndUpload(false, false)
 		}
 	}
 	m.Separator()
-	if m.Item("刷新").Chosen() {
+	if m.Item("刷新").Icon(icons.MenuRefresh).Chosen() {
 		a.refreshPane(p)
 		if p.side == "cloud" {
 			// 同上：手动刷新强制以云端为准
