@@ -565,29 +565,7 @@ func (a *App) paneView(c *ui.Context, p *pane, title, icon string) {
 				a.navigatePane(p, parentDir(p.cwd))
 			}
 		})
-		// 云端栏专属操作
-		if p.side == "cloud" {
-			ui.Row(c).Padding(0, 12).Gap(6).Children(func() {
-				if ui.Button(c.Key("mkdir"), "新建文件夹").Clicked() {
-					a.win.Update(func() { a.newDir, a.newDirName = true, "" })
-				}
-				if ui.Button(c.Key("upload"), "上传文件").Clicked() {
-					a.pickAndUpload(false, false)
-				}
-				if ui.Button(c.Key("uploaddir"), "上传文件夹").Clicked() {
-					a.pickAndUpload(true, false)
-				}
-				if ui.Button(c.Key("uploaddel"), "上传并删本地").Clicked() {
-					a.pickAndUpload(false, true)
-				}
-				if ui.Button(c.Key("migrate"), "下载").Clicked() {
-					if p.selPath != "" {
-						a.migratePath = p.selPath
-						a.win.Update(func() { a.confirmMigrate = true })
-					}
-				}
-			})
-		}
+		// 云端操作全部在右键菜单中（行右键/空白右键），不再放按钮行
 		// 搜索
 		ui.Row(c).Padding(0, 12).Gap(6).Children(func() {
 			ui.SearchField(c, &p.query).Placeholder(searchPlaceholder(p.side)).Grow(1)
