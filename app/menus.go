@@ -135,9 +135,9 @@ func (a *App) cloudRowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 		item("重命名…", func() { a.renameMode, a.renameName = true, es[0].Name }).Icon(icons.MenuEdit)
 	}
 	item("删除", func() {
-		for _, e := range es {
-			a.deleteCloudEntry(e)
-		}
+		// WebDAV 删除即永久丢失（无最近删除兜底），必须确认
+		a.deleteCloudPaths = append([]vfs.Info{}, es...)
+		a.confirmDeleteCloud = true
 	}).Icon(icons.MenuTrash).Danger()
 	m.Separator()
 	item("详细信息", func() {

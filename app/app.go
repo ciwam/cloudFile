@@ -54,6 +54,8 @@ type App struct {
 	pendingUploadPaths []string
 	confirmMigrate     bool
 	migratePaths       []string // 待下载的云端路径（多选时可多个）
+	confirmDeleteCloud bool     // 云端删除确认框（WebDAV 删除即永久丢失）
+	deleteCloudPaths   []vfs.Info
 
 	showTrans bool
 

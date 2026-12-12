@@ -99,6 +99,33 @@ func (a *App) dialogs(c *ui.Context) {
 			a.startMigrate(false)
 		}, func() { a.confirmMigrate = false })
 	})
+	// 云端删除确认：WebDAV 删除即永久丢失，无最近删除兜底
+	ui.Modal(c, &a.confirmDeleteCloud, func() {
+		t := c.Theme()
+		a.dialogTitle(c, "删除云端文件？")
+		n := len(a.deleteCloudPaths)
+		if n == 1 {
+			ui.Textf(c, "将永久删除 %s。", a.deleteCloudPaths[0].Path).Wrap()
+		} else {
+			var total int64
+			for _, e := range a.deleteCloudPaths {
+				total += e.Size
+			}
+			ui.Textf(c, "将永久删除选中的 %d 项（共 %s）。", n, a.fmtSize(total)).Wrap()
+		}
+		ui.Text(c, "云端删除不可恢复（123 网盘无最近删除）。").Wrap().TextColor(t.Danger)
+		a.dialogActions(c, "永久删除", func() {
+			a.confirmDeleteCloud = false
+			for _, e := range a.deleteCloudPaths {
+				a.deleteCloudEntry(e)
+			}
+			a.deleteCloudPaths = nil
+			logf("[menu] 确认删除云端 %d 项", n)
+		}, func() {
+			a.confirmDeleteCloud = false
+			a.deleteCloudPaths = nil
+		})
+	})
 	// 设置：文件（本地启动目录）+ 扩展 → AI → 通过 MCP 连接的代理
 	ui.Modal(c, &a.showMCPSet, func() {
 		t := c.Theme()
