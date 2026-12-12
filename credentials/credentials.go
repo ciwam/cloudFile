@@ -26,6 +26,7 @@ const (
 	keyServer   = "cred.server"
 	keyUsername = "cred.username"
 	keyPassword = "cred.password"
+	keyName     = "cred.name"
 	keySalt     = "cred.salt"
 )
 
@@ -162,15 +163,18 @@ func (s *Store) get(key string) (string, error) {
 	return s.decrypt(enc)
 }
 
-// Save 保存三项凭据（各自独立加密）。
-func (s *Store) Save(server, username, password string) error {
+// Save 保存凭据（各自独立加密）。name 为云端栏显示名，可空。
+func (s *Store) Save(server, username, password, name string) error {
 	if err := s.put(keyServer, server); err != nil {
 		return err
 	}
 	if err := s.put(keyUsername, username); err != nil {
 		return err
 	}
-	return s.put(keyPassword, password)
+	if err := s.put(keyPassword, password); err != nil {
+		return err
+	}
+	return s.put(keyName, name)
 }
 
 // Creds 读出的凭据。
@@ -178,9 +182,10 @@ type Creds struct {
 	Server   string
 	Username string
 	Password string
+	Name     string // 云端栏显示名（网盘品牌名），空则 UI 用默认
 }
 
-// Load 读取三项凭据；从未保存过返回零值（不算错误）。
+// Load 读取凭据；从未保存过返回零值（不算错误）。
 func (s *Store) Load() (Creds, error) {
 	var c Creds
 	var err error
@@ -190,6 +195,9 @@ func (s *Store) Load() (Creds, error) {
 	if c.Username, err = s.get(keyUsername); err != nil {
 		return c, err
 	}
-	c.Password, err = s.get(keyPassword)
+	if c.Password, err = s.get(keyPassword); err != nil {
+		return c, err
+	}
+	c.Name, err = s.get(keyName)
 	return c, err
 }

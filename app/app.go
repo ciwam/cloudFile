@@ -68,6 +68,9 @@ type App struct {
 	dirSizes map[string]int64
 	dirMu    sync.Mutex
 
+	// cloudName 云端栏显示名（来自凭据 WEBDAV_NAME，随网盘品牌变）。
+	cloudName string
+
 	panelKind    int             // 底部面板：0=进度 1=记录 2=索引 3=日志
 	logLines     []string        // 应用日志环形缓冲（logf 写入，上限 logMaxLines）
 	logFull      bool            // 缓冲曾满（日志面板显示"已截断"）
@@ -114,8 +117,12 @@ func New(fs vfs.FS, store *cache.Store) *App {
 	return a
 }
 
-func Run(fs vfs.FS, store *cache.Store) error {
+func Run(fs vfs.FS, store *cache.Store, cloudName string) error {
 	a := New(fs, store)
+	a.cloudName = strings.TrimSpace(cloudName)
+	if a.cloudName == "" {
+		a.cloudName = "云端" // .env.local 未配 WEBDAV_NAME 时的默认
+	}
 	activeApp.Store(a)
 	transfer.Logf = logf // 队列层日志统一走应用的 logf（stderr+面板+文件）
 	openLogFile()
@@ -584,7 +591,7 @@ func (a *App) view(c *ui.Context) {
 				// 会成为 Row 的最小高度，把面板底部推出窗口外
 				ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
 					a.paneView(c, a.local, "本地文件", icons.Disk)
-					a.paneView(c, a.cloud, "123 网盘", icons.Cloud)
+					a.paneView(c, a.cloud, a.cloudName, icons.Cloud)
 				})
 			},
 			func() {
@@ -602,7 +609,7 @@ func (a *App) view(c *ui.Context) {
 	} else {
 		ui.Row(c).Grow(1).Children(func() {
 			a.paneView(c, a.local, "本地文件", icons.Disk)
-			a.paneView(c, a.cloud, "123 网盘", icons.Cloud)
+			a.paneView(c, a.cloud, a.cloudName, icons.Cloud)
 		})
 	}
 	// 空格预览：QuickLook 习惯——选中文件按空格弹出，开着时再按关闭。

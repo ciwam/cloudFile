@@ -42,16 +42,24 @@ func main() {
 		envUser := os.Getenv("WEBDAV_123_USERNAME")
 		envPwd := os.Getenv("WEBDAV_123_PASSWORD")
 		if envUser == "" || envPwd == "" {
-			fmt.Fprintln(os.Stderr, "缺少凭据：请配置 .env.local（WEBDAV_123_URL/USERNAME/PASSWORD）后重启，应用会导入")
+			fmt.Fprintln(os.Stderr, "缺少凭据：请配置 .env.local（WEBDAV_123_URL/USERNAME/PASSWORD，可选 WEBDAV_NAME）后重启，应用会导入")
 			os.Exit(1)
 		}
 		c = credentials.Creds{
 			Server:   os.Getenv("WEBDAV_123_URL"),
 			Username: envUser,
 			Password: envPwd,
+			Name:     os.Getenv("WEBDAV_NAME"),
 		}
-		if err := creds.Save(c.Server, c.Username, c.Password); err != nil {
+		if err := creds.Save(c.Server, c.Username, c.Password, c.Name); err != nil {
 			fmt.Fprintln(os.Stderr, "凭据保存失败（本次会话用内存值）:", err)
+		}
+	} else if envName := loadEnvValue(".env.local", "WEBDAV_NAME"); envName != "" && envName != c.Name {
+		// 存量凭据 + env 配了新的显示名：只更新名称，不动地址账号密码
+		if err := creds.Save(c.Server, c.Username, c.Password, envName); err != nil {
+			fmt.Fprintln(os.Stderr, "显示名更新失败（本次用库内值）:", err)
+		} else {
+			c.Name = envName
 		}
 	}
 	if c.Server == "" {
@@ -59,7 +67,7 @@ func main() {
 	}
 
 	fs := webdav.New(webdav.Config{BaseURL: c.Server, Username: c.Username, Password: c.Password})
-	if err := app.Run(fs, store); err != nil {
+	if err := app.Run(fs, store, c.Name); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -92,4 +100,22 @@ func loadEnv(path string) {
 			os.Setenv(strings.TrimSpace(k), strings.TrimSpace(v))
 		}
 	}
+}
+
+// loadEnvValue 只读 env 文件里单个键的值（不写入进程环境）。
+func loadEnvValue(path, key string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == key {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
