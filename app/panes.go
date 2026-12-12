@@ -492,17 +492,11 @@ func (a *App) dirSizeOf(side, path string) (int64, bool) {
 
 func (a *App) setupDrop(c *ui.Context, p *pane, col ui.Element) {
 	t := c.Theme()
-	highlight := func() {
-		if a.dragOverPane(p) {
-			col.Border(2, t.Accent)
-		}
-	}
 	if p.side == "cloud" {
 		// 接收本地栏拖出的本地绝对路径 → 上传
 		if _, over := ui.DragOver[[]string](col); over {
 			col.Border(2, t.Accent)
 		}
-		highlight()
 		if paths, ok := ui.Drop[[]string](col); ok && len(paths) > 0 {
 			a.uploadLocalPaths(paths)
 		}
@@ -519,15 +513,10 @@ func (a *App) setupDrop(c *ui.Context, p *pane, col ui.Element) {
 	if _, over := ui.DragOver[cloudDrag](col); over {
 		col.Border(2, t.Accent)
 	}
-	highlight()
 	if d, ok := ui.Drop[cloudDrag](col); ok && len(d.Paths) > 0 {
 		a.downloadToPane(d.Paths)
 	}
 }
-
-// dragOverPane 判断是否有拖拽悬停在某一栏上（供两栏互相高亮；简单起见
-// 各栏只响应直接悬停在自己身上的高亮——由 setupDrop 内 DragOver 处理）。
-func (a *App) dragOverPane(p *pane) bool { return false }
 
 // uploadLocalPaths 把一组本地路径加入上传队列（目标为云端栏当前目录）。
 // downloadToPane 把云端路径下载到本地栏当前目录。

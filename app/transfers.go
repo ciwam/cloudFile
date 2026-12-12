@@ -43,7 +43,8 @@ func (a *App) downloadToPane(remotePaths []string) {
 		dest := filepath.Join(destBase, filepath.Base(remote))
 		if info.IsDir {
 			go func(remote string) {
-				a.win.Update(func() { a.downloadTree(remote, destBase); a.showTrans = true })
+				// 目录下载落在 destBase/目录名 下，与单文件的 dest 布局一致
+				a.win.Update(func() { a.downloadTree(remote, filepath.Join(destBase, filepath.Base(remote))); a.showTrans = true })
 			}(remote)
 			continue
 		}
@@ -234,26 +235,9 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 	a.tq.EnqueueUploadBatch(localPath, remote, info.Size(), vfs.ConflictRename, del, batch)
 }
 
-// downloadTree 递归下载云端目录。
-func (a *App) downloadTree(remote, dest string) {
-	items, err := a.fs.List(context.Background(), remote)
-	if err != nil {
-		return
-	}
-	base := filepath.Base(remote)
-	destDir := filepath.Join(dest, base)
-	_ = os.MkdirAll(destDir, 0o755)
-	for _, it := range items {
-		name := strings.TrimPrefix(strings.TrimPrefix(it.Path, remote), "/")
-		if it.IsDir {
-			a.downloadTreeAt(it.Path, filepath.Join(destDir, name))
-			continue
-		}
-		a.tq.EnqueueDownload(it.Path, filepath.Join(destDir, name), it.Size)
-	}
-}
-
-func (a *App) downloadTreeAt(remote, destDir string) {
+// downloadTree 递归下载云端目录到 destDir（remote 的目录名不追加，
+// 调用方决定目标布局；条目相对 remote 的路径作为 destDir 内的相对结构）。
+func (a *App) downloadTree(remote, destDir string) {
 	items, err := a.fs.List(context.Background(), remote)
 	if err != nil {
 		return
@@ -262,7 +246,7 @@ func (a *App) downloadTreeAt(remote, destDir string) {
 	for _, it := range items {
 		name := strings.TrimPrefix(strings.TrimPrefix(it.Path, remote), "/")
 		if it.IsDir {
-			a.downloadTreeAt(it.Path, filepath.Join(destDir, name))
+			a.downloadTree(it.Path, filepath.Join(destDir, name))
 			continue
 		}
 		a.tq.EnqueueDownload(it.Path, filepath.Join(destDir, name), it.Size)
@@ -284,7 +268,7 @@ func (a *App) startMigrate(delRemote bool) {
 		}
 		win.Update(func() {
 			for _, remote := range remotes {
-				a.downloadTree(remote, dests[0])
+				a.downloadTree(remote, filepath.Join(dests[0], filepath.Base(remote)))
 			}
 			a.showTrans = true
 		})
