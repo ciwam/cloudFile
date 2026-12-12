@@ -424,7 +424,13 @@ func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(t.Local), 0o755); err != nil {
 		return 0, err
 	}
-	dst, err := os.Create(t.Local)
+	// 绝不静默覆盖：本地已有同名文件时自动改名 name(1).ext（与上传的
+	// ConflictRename 语义一致），并在任务上记下最终落点
+	local := t.Local
+	if _, err := os.Stat(local); err == nil {
+		local = uniqueLocalPath(local)
+	}
+	dst, err := os.Create(local)
 	if err != nil {
 		return 0, err
 	}
@@ -434,13 +440,33 @@ func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
 	n, copyErr := io.Copy(dst, pr)
 	closeErr := dst.Close()
 	if copyErr != nil {
-		os.Remove(t.Local) // 清理半成品
+		os.Remove(local) // 清理半成品
 		return n, copyErr
 	}
 	if closeErr != nil {
 		return n, closeErr
 	}
+	if local != t.Local {
+		q.setTask(t.ID, func(t2 *Task) { t2.Local = local })
+	}
 	return n, nil
+}
+
+// uniqueLocalPath 生成 name(1).ext、name(2).ext……第一个不存在的本地路径。
+func uniqueLocalPath(path string) string {
+	dir, name := filepath.Split(path)
+	ext := ""
+	base := name
+	if j := strings.LastIndex(name, "."); j > 0 {
+		ext, base = name[j:], name[:j]
+	}
+	for n := 1; n < 1000; n++ {
+		candidate := filepath.Join(dir, fmt.Sprintf("%s(%d)%s", base, n, ext))
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+	}
+	return path
 }
 
 func (q *Queue) fail(id int, err error) {
