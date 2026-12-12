@@ -1,0 +1,257 @@
+// 右键菜单：本地/云端行菜单、空白处菜单、菜单样式与选中改写。
+package app
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+	"github.com/wangs/cloudFile/app/icons"
+	"github.com/wangs/cloudFile/transfer"
+	"github.com/wangs/cloudFile/vfs"
+)
+
+type closurePane struct {
+	p *pane
+	e vfs.Info
+}
+
+// chosenEntries 返回当前多选的条目（按表格顺序）。选中集合为空或只有
+
+func (a *App) menuLook(c *ui.Context) ui.PopoverMenuOptions {
+	t := c.Theme()
+	return ui.PopoverMenuOptions{
+		Panel: func(panel ui.Element) {
+			panel.Background(t.Background).Border(1, t.Border).Radius(12).
+				Padding(4).NoShadow().Shadow(0, 10, 34, 0, ui.RGBA(0, 0, 0, 0.22))
+		},
+		Item: func(item ui.Element) {
+			item.Radius(8).Padding(4, 10)
+		},
+	}
+}
+
+// rowContextMenu 给行单元格挂右键菜单。本地栏：上传/上传并删本地/
+// 在 Finder 中显示/移到废纸篓/显示简介；云端栏：下载/重命名/删除/
+// 详细信息。多选（Cmd 点击、Shift 点击）时批量操作。
+func (a *App) rowContextMenu(c *ui.Context, cell ui.Element, p *pane, e vfs.Info) {
+	if p.side == "local" {
+		cell.PopoverMenu(func(m *ui.Menu) { a.rowMenu(c, closurePane{p, e}, m) }, a.menuLook(c))
+	} else {
+		cell.PopoverMenu(func(m *ui.Menu) { a.cloudRowMenu(c, closurePane{p, e}, m) }, a.menuLook(c))
+	}
+}
+
+// rowMenu 本地栏行右键菜单（菜单打开时才跑，多选时批量）。
+func (a *App) rowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
+	p, e := rp.p, rp.e
+	a.retargetMenu(p, e)
+	es := p.chosenEntries(p.entries)
+	names := entryNames(es)
+	item := func(label string, fn func()) *ui.MenuItem {
+		it := m.Item(label)
+		if it.Chosen() {
+			logf("[menu] chosen %q for %v", label, names)
+			fn()
+		}
+		return it
+	}
+	item("上传到云端", func() {
+		for _, e := range es {
+			a.uploadPath(localPath(e.Path), a.cloud.cwd, false)
+		}
+		a.showTrans = true
+	}).Icon(icons.MenuUpload)
+	item("上传并删本地", func() {
+		for _, e := range es {
+			a.uploadPath(localPath(e.Path), a.cloud.cwd, true)
+		}
+		a.showTrans = true
+	}).Icon(icons.MenuUpload)
+	m.Separator()
+	item("在 Finder 中显示", func() {
+		if len(es) > 0 {
+			mygo.Shell.OpenPath(filepath.Dir(localPath(es[0].Path)))
+		}
+	}).Icon(icons.MenuFinder)
+	item("复制文件名", func() {
+		ns := make([]string, len(es))
+		for i, e := range es {
+			ns[i] = e.Name
+		}
+		c.WriteClipboard(strings.Join(ns, "\n"))
+	}).Icon(icons.MenuEdit)
+	item("移到废纸篓", func() {
+		for _, e := range es {
+			a.trashLocalEntry(e)
+		}
+	}).Icon(icons.MenuTrash).Danger()
+	m.Separator()
+	item("显示简介", func() {
+		e := es[len(es)-1]
+		side := "local"
+		a.win.Update(func() { a.infoEntry, a.infoSide = &e, side; a.showInfo = true })
+	}).Icon(icons.MenuInfo)
+}
+
+// cloudRowMenu 云端栏行右键菜单（多选时批量；重命名/详细信息只在单选时给）。
+func (a *App) cloudRowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
+	p, e := rp.p, rp.e
+	a.retargetMenu(p, e)
+	es := p.chosenEntries(p.entries)
+	names := entryNames(es)
+	item := func(label string, fn func()) *ui.MenuItem {
+		it := m.Item(label)
+		if it.Chosen() {
+			logf("[menu] chosen %q for %v", label, names)
+			fn()
+		}
+		return it
+	}
+	item("下载", func() {
+		for _, e := range es {
+			a.migratePaths = append(a.migratePaths, e.Path)
+		}
+		a.confirmMigrate = true
+	}).Icon(icons.MenuDownload)
+	item("复制文件名", func() {
+		ns := make([]string, len(es))
+		for i, e := range es {
+			ns[i] = e.Name
+		}
+		c.WriteClipboard(strings.Join(ns, "\n"))
+	}).Icon(icons.MenuEdit)
+	m.Separator()
+	if len(es) == 1 {
+		item("重命名…", func() { a.renameMode, a.renameName = true, es[0].Name }).Icon(icons.MenuEdit)
+	}
+	item("删除", func() {
+		for _, e := range es {
+			a.deleteCloudEntry(e)
+		}
+	}).Icon(icons.MenuTrash).Danger()
+	m.Separator()
+	item("详细信息", func() {
+		e := es[len(es)-1]
+		side := "cloud"
+		a.win.Update(func() { a.infoEntry, a.infoSide = &e, side; a.showInfo = true })
+	}).Icon(icons.MenuInfo)
+}
+
+// retargetMenu 右键一个未选中的行时改选它（Finder 习惯）。mygo 的
+// MenuKeepsSelection 只保留已选中行的多选，未选中行要自己改选。
+// 只在菜单打开的这一刻跑——不能放 build 路径，否则每帧都清空多选。
+func (a *App) retargetMenu(p *pane, e vfs.Info) {
+	if p.chosen.Has(e.Path) {
+		return
+	}
+	p.chosen.Clear()
+	for i, en := range p.entries {
+		if en.Path == e.Path {
+			p.selected, p.selPath = i, e.Path
+			break
+		}
+	}
+	p.chosen.Add(e.Path)
+}
+
+// entryNames 最多取前 3 个名字，用于菜单日志。
+func entryNames(es []vfs.Info) []string {
+	ns := make([]string, 0, len(es))
+	for i, e := range es {
+		if i == 3 {
+			ns = append(ns, fmt.Sprintf("等 %d 项", len(es)))
+			break
+		}
+		ns = append(ns, e.Name)
+	}
+	return ns
+}
+
+// blankMenuItems 右键空白处（未选中任何行）的菜单：按当前目录操作。
+func (a *App) blankMenuItems(m *ui.Menu, p *pane) {
+	if p.side == "local" {
+		if m.Item("上传文件到云端").Icon(icons.MenuUpload).Chosen() {
+			a.pickAndUpload(false, false)
+		}
+		if m.Item("上传文件夹到云端").Icon(icons.MenuFolder).Chosen() {
+			a.pickAndUpload(true, false)
+		}
+		if m.Item("上传并删本地…").Icon(icons.MenuUpload).Chosen() {
+			a.pickAndUpload(false, true)
+		}
+	} else {
+		if m.Item("新建文件夹").Icon(icons.MenuFolderPlus).Chosen() {
+			a.win.Update(func() { a.newDir, a.newDirName = true, "" })
+		}
+		if m.Item("上传文件到当前目录").Icon(icons.MenuUpload).Chosen() {
+			a.pickAndUpload(false, false)
+		}
+	}
+	m.Separator()
+	if m.Item("刷新").Icon(icons.MenuRefresh).Chosen() {
+		a.refreshPane(p)
+		if p.side == "cloud" {
+			// 同上：手动刷新强制以云端为准
+			a.forceRefreshCloud(p.cwd)
+		}
+	}
+}
+
+// trashLocalEntry 把本地条目移入废纸篓并刷新本地栏。
+func (a *App) trashLocalEntry(e vfs.Info) {
+	go func() {
+		if err := transfer.TrashLocal(localPath(e.Path)); err != nil {
+			logf("移到废纸篓失败 %s: %v", e.Path, err)
+			return
+		}
+		a.win.Update(func() { a.refreshPane(a.local) })
+	}()
+}
+
+// deleteCloudEntry 删除云端条目（递归）并同步缓存、刷新云端栏。
+func (a *App) deleteCloudEntry(e vfs.Info) {
+	go func() {
+		if err := a.fs.Delete(context.Background(), e.Path); err != nil {
+			logf("删除失败 %s: %v", e.Path, err)
+			return
+		}
+		_ = a.store.Delete(context.Background(), e.Path)
+		a.win.Update(func() { a.refreshPane(a.cloud) })
+	}()
+}
+
+// applyRename 应用云端重命名：vfs.Rename + 缓存级联 + 刷新。
+func (a *App) applyRename() {
+	a.renameMode = false
+	name := strings.TrimSpace(a.renameName)
+	if name == "" || a.cloud.selPath == "" || name == filepath.Base(a.cloud.selPath) {
+		return
+	}
+	old := a.cloud.selPath
+	dir := old
+	if i := strings.LastIndex(old, "/"); i >= 0 {
+		dir = old[:i]
+	} else {
+		dir = "."
+	}
+	var target string
+	if dir == "." {
+		target = name
+	} else {
+		target = dir + "/" + name
+	}
+	go func() {
+		if err := a.fs.Rename(context.Background(), old, target); err != nil {
+			logf("重命名失败 %s → %s: %v", old, target, err)
+			return
+		}
+		_ = a.store.Rename(context.Background(), old, target)
+		a.win.Update(func() { a.refreshPane(a.cloud) })
+	}()
+}
+
+// infoRow 详细信息对话框里的键值行。

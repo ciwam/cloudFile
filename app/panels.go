@@ -1,0 +1,299 @@
+// 底部面板：传输进度、传输记录、索引任务。
+package app
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/wangs/cloudFile/app/icons"
+	"github.com/wangs/cloudFile/transfer"
+)
+
+func (a *App) transferPanel(c *ui.Context) {
+	t := c.Theme()
+	tasks := a.tq.Tasks()
+	active := a.tq.ActiveCount()
+
+	// 活跃（进行中/等待）在前，其后按状态：失败 > 完成 > 取消
+	rank := func(tk transfer.Task) int {
+		switch tk.State {
+		case transfer.StateRunning, transfer.StateVerifying, transfer.StatePending:
+			return 0
+		case transfer.StateFailed:
+			return 1
+		case transfer.StateDone:
+			return 2
+		default:
+			return 3
+		}
+	}
+	sorted := make([]transfer.Task, len(tasks))
+	copy(sorted, tasks)
+	sort.SliceStable(sorted, func(i, j int) bool { return rank(sorted[i]) < rank(sorted[j]) })
+
+	ui.Column(c).Grow(1).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
+		// 标题：状态摘要 + 关闭（进度/记录已拆为两个独立面板，面板内不再有 Tab）
+		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+			if active > 0 {
+				ui.Spinner(c)
+				ui.Textf(c, "传输 %d 个进行中", active).TextColor(t.TextMuted)
+			} else {
+				ui.Text(c, "传输全部完成").TextColor(t.Success)
+			}
+			ui.Spacer(c)
+			if ui.Button(c.Key("trans-close"), "×").Clicked() {
+				a.showTrans = false
+			}
+		})
+		if len(sorted) == 0 {
+			ui.Column(c).Grow(1).Fill().Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "暂无传输任务").TextColor(t.TextMuted)
+			})
+		} else {
+			// 一行一个任务，纵向滚动
+			ui.Scroll(c).Grow(1).Fill().Padding(0, 8, 8, 8).Children(func() {
+				ui.Column(c).Fill().Gap(4).Children(func() {
+					for i := range sorted {
+						a.transferCard(c, sorted[i])
+					}
+				})
+			})
+		}
+		// 进度 Tab 专属操作
+		if active > 0 {
+			ui.Row(c).Padding(0, 14, 8, 8).Justify(ui.End).Children(func() {
+				if ui.Button(c.Key("clear"), "清除已完成").Clicked() {
+					a.tq.ClearFinished()
+				}
+			})
+		}
+	})
+}
+
+// transferCard 底部面板里的单个传输任务行。
+func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
+	t := c.Theme()
+	stateText, stateColor := a.transState(tk, t)
+	ui.Row(c).Fill().Padding(6, 10).Gap(10).AlignItems(ui.Center).Border(1, t.Border).Background(t.Surface).Children(func() {
+		ic, iconColor := icons.Upload, t.Accent
+		switch {
+		case tk.Kind == "download":
+			ic, iconColor = icons.Download, t.Accent
+		case tk.State == transfer.StateDone:
+			ic, iconColor = icons.Check, t.Success
+		case tk.State == transfer.StateFailed:
+			ic, iconColor = icons.X, t.Danger
+		case tk.State == transfer.StateCanceled:
+			ic, iconColor = icons.Dash, t.TextMuted
+		}
+		ui.Icon(c, ic).Size(14, 14).TextColor(iconColor)
+		ui.Text(c, filepath.Base(tk.Remote)).Grow(1).SingleLine()
+		// 进行中：进度条 + 已传/总量 + 速度；失败：错误信息
+		switch tk.State {
+		case transfer.StateRunning, transfer.StateVerifying:
+			if tk.Size > 0 {
+				frac := float64(tk.Done) / float64(tk.Size)
+				ui.Textf(c, "%s / %s", a.fmtSize(tk.Done), a.fmtSize(tk.Size)).FontSize(11).TextColor(t.TextMuted).SingleLine()
+				ui.Progress(c, frac).Width(120).Height(4)
+				if speed := a.transSpeed(tk); speed != "" {
+					ui.Text(c, speed).FontSize(11).TextColor(t.TextMuted).SingleLine()
+				} else {
+					ui.Textf(c, "%.0f%%", frac*100).FontSize(11).TextColor(t.TextMuted)
+				}
+			} else {
+				ui.Progress(c, -1).Width(120).Height(4)
+			}
+		case transfer.StateFailed:
+			if tk.Err != "" {
+				ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Grow(2).SingleLine()
+			}
+		}
+		ui.Text(c, stateText).TextColor(stateColor).FontSize(11).SingleLine()
+		if tk.State == transfer.StateRunning || tk.State == transfer.StatePending {
+			if ui.Button(c.Key(fmt.Sprintf("cancel-%d", tk.ID)), "取消").Clicked() {
+				a.tq.Cancel(tk.ID)
+			}
+		}
+	})
+}
+
+// transState 任务状态文案与颜色。
+func (a *App) transState(tk transfer.Task, t *ui.Theme) (string, ui.Color) {
+	switch tk.State {
+	case transfer.StateDone:
+		return "完成", t.Success
+	case transfer.StateFailed:
+		return "失败", t.Danger
+	case transfer.StateCanceled:
+		return "已取消", t.TextMuted
+	case transfer.StatePending:
+		return "等待中", t.TextMuted
+	case transfer.StateVerifying:
+		return "校验中", t.TextMuted
+	default:
+		return "", t.TextMuted
+	}
+}
+
+// transSpeed 任务进行中的传输速度（基于 StartedAt 平均速度）。
+func (a *App) transSpeed(tk transfer.Task) string {
+	if tk.StartedAt.IsZero() || tk.Done <= 0 {
+		return ""
+	}
+	secs := time.Since(tk.StartedAt).Seconds()
+	if secs < 1 {
+		return ""
+	}
+	return fmt.Sprintf("%s/s · %.0f%%", a.fmtSize(int64(float64(tk.Done)/secs)), float64(tk.Done)/float64(tk.Size)*100)
+}
+
+// historyPanel 底部传输记录面板：已完成/失败/取消的任务（最新在前）。
+func (a *App) historyPanel(c *ui.Context) {
+	t := c.Theme()
+	// 方向：最早 → 最近
+	timeOf := func(tk transfer.Task) time.Time { return tk.StartedAt }
+	sorted := make([]transfer.Task, len(a.transHistory))
+	copy(sorted, a.transHistory)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return timeOf(sorted[i]).After(timeOf(sorted[j]))
+	})
+
+	ui.Column(c).Grow(1).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
+		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "传输记录").Bold()
+			ui.Textf(c, "%d 条", len(sorted)).TextColor(t.TextMuted)
+			ui.Spacer(c)
+			if ui.Button(c.Key("history-clear"), "清空记录").Clicked() {
+				a.transHistory = nil
+			}
+			if ui.Button(c.Key("trans-close"), "×").Clicked() {
+				a.showTrans = false
+			}
+		})
+		if len(sorted) == 0 {
+			ui.Column(c).Grow(1).Fill().Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "暂无传输记录").TextColor(t.TextMuted)
+			})
+		} else {
+			// 一行一条记录，纵向滚动
+			ui.Scroll(c).Grow(1).Fill().Padding(0, 8, 8, 8).Children(func() {
+				ui.Column(c).Fill().Gap(4).Children(func() {
+					for i := range sorted {
+						a.historyCard(c, sorted[i])
+					}
+				})
+			})
+		}
+	})
+}
+
+// historyCard 传输记录里的单条行。
+func (a *App) historyCard(c *ui.Context, tk transfer.Task) {
+	t := c.Theme()
+	stateText, stateColor := a.transState(tk, t)
+	when := tk.StartedAt
+	if when.IsZero() {
+		when = time.Now()
+	}
+	ui.Row(c).Fill().Padding(6, 10).Gap(10).AlignItems(ui.Center).Border(1, t.Border).Background(t.Surface).Children(func() {
+		ic, iconColor := icons.Upload, t.Accent
+		switch {
+		case tk.Kind == "download":
+			ic, iconColor = icons.Download, t.Accent
+		case tk.State == transfer.StateDone:
+			ic, iconColor = icons.Check, t.Success
+		case tk.State == transfer.StateFailed:
+			ic, iconColor = icons.X, t.Danger
+		case tk.State == transfer.StateCanceled:
+			ic, iconColor = icons.Dash, t.TextMuted
+		}
+		ui.Icon(c, ic).Size(14, 14).TextColor(iconColor)
+		name := filepath.Base(tk.Remote)
+		if tk.Kind == "upload" {
+			name = filepath.Base(tk.Local)
+		}
+		ui.Text(c, name).Grow(1).SingleLine()
+		if tk.State == transfer.StateFailed && tk.Err != "" {
+			ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Grow(2).SingleLine()
+		} else if tk.Size > 0 {
+			ui.Text(c, a.fmtSize(tk.Size)).FontSize(11).TextColor(t.TextMuted)
+		}
+		dir := "→ 云端"
+		if tk.Kind == "download" {
+			dir = "→ 本地"
+		}
+		ui.Text(c, dir).FontSize(11).TextColor(t.TextMuted).SingleLine()
+		ui.Textf(c, "%s %s", stateText, when.Format("15:04")).FontSize(11).TextColor(stateColor).SingleLine()
+	})
+}
+
+// dialogTitle 对话框统一标题：15 号加粗，与内容留出间距。
+
+func searchPlaceholder(side string) string {
+	if side == "cloud" {
+		return "搜索云端文件"
+	}
+	return "搜索本地文件"
+}
+
+func (a *App) indexPanel(c *ui.Context) {
+	t := c.Theme()
+	last := a.store.LastIndexed(context.Background())
+	ui.Column(c).Grow(1).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
+		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+			if a.idxRunning {
+				ui.Spinner(c)
+				ui.Text(c, "正在索引云端文件…").TextColor(t.TextMuted)
+			} else if a.idxErr != "" {
+				ui.Text(c, "索引失败").TextColor(t.Danger)
+			} else if !last.IsZero() {
+				ui.Icon(c, icons.Check).Size(14, 14).TextColor(t.Success)
+				ui.Textf(c, "上次索引 %s", last.Format("2006-01-02 15:04")).TextColor(t.TextMuted)
+			} else {
+				ui.Text(c, "尚未索引").TextColor(t.TextMuted)
+			}
+			ui.Spacer(c)
+			// 重建索引/停止放标题行：面板底部可能被双栏内容的最小高度推出窗口外
+			if a.idxRunning {
+				if !a.idxNeedStop {
+					if ui.Button(c.Key("index-stop"), "停止").Clicked() {
+						a.stopIndexJob()
+					}
+				} else {
+					ui.Text(c, "正在停止…").TextColor(t.TextMuted)
+				}
+			} else if ui.PrimaryButton(c.Key("index-rebuild"), "重建索引").Clicked() {
+				a.startIndexJob(false)
+			}
+			if ui.Button(c.Key("index-close"), "×").Clicked() {
+				a.showTrans = false
+			}
+		})
+		ui.Column(c).Grow(1).Fill().Justify(ui.Center).AlignItems(ui.Center).Gap(8).Padding(0, 24).Children(func() {
+			if a.idxErr != "" {
+				ui.Text(c, a.idxErr).TextColor(t.Danger).Wrap()
+			}
+			if a.idxRunning {
+				if a.idxTotal > 0 {
+					frac := float64(a.idxDone) / float64(a.idxTotal)
+					ui.Progress(c, frac).Grow(1)
+					ui.Textf(c, "%d / %d 项 (%.0f%%)", a.idxDone, a.idxTotal, frac*100).TextColor(t.TextMuted)
+				} else {
+					ui.Progress(c, -1).Grow(1)
+					ui.Textf(c, "已获取 %d 项…", a.idxDone).TextColor(t.TextMuted)
+				}
+			} else if a.idxNotice != "" {
+				ui.Icon(c, icons.Check).Size(14, 14).TextColor(t.Success)
+				ui.Text(c, a.idxNotice).TextColor(t.TextMuted)
+			} else if a.idxErr == "" {
+				ui.Text(c, "索引用于加速云端目录浏览与搜索，不影响云端数据。").TextColor(t.TextMuted).Wrap()
+			}
+		})
+	})
+}
+
+// setupDrop 让整栏接收对侧拖出的值。云端栏还接收 Finder 拖入的文件。

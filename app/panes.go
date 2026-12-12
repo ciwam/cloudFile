@@ -1,0 +1,507 @@
+// Package app 的双栏浏览状态与数据加载：pane 状态、目录加载/导航/搜索、
+// 云端列表一致性校验、文件夹大小统计、栏间拖放。
+package app
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/wangs/cloudFile/vfs"
+)
+
+// pane 双栏中一侧的浏览状态（仅主线程读写；后台 goroutine 用 win.Update 修改）。
+type pane struct {
+	side      string // "local" | "cloud"
+	cwd       string // 当前目录 vpath，"." 表示根
+	entries   []vfs.Info
+	loading   bool
+	loadErr   string
+	query     string // 本栏搜索词
+	results   []vfs.Info
+	searching bool
+	selected  int    // 表格选中行
+	selPath   string // 选中项 vpath
+
+	// sortCol/sortDesc 是表头排序状态：点击列名切换正/倒序。entries 按
+	// 此排序展示；上次持久排序不保留，切目录恢复默认（名称正序，目录在前）。
+	sortCol  string // ""=默认（名称正序目录在前），"名称"/"大小"/"修改时间"
+	sortDesc bool
+
+	// tableState 跨帧持有：mygo 的 List/Table 要求每帧用同一个
+	// ListState，每帧新建会把列表当成"刚换的新列表"，用户滚动被丢弃
+	// （表现为触控板滑动无效、画面回弹）。导航到新目录时置 nil 重建。
+	tableState *ui.ListState
+
+	// selectOnLoad 目录加载完成后要选中的条目路径（左右键导航的选中
+	// 恢复）：空串选第一项，"-"不选。排序后在 paneFiles 里应用。
+	selectOnLoad string
+
+	// lastMouseY/lastMouseX 键盘导航态检测鼠标移动用（表格内相对坐标）。
+	lastMouseX, lastMouseY float32
+
+	// chosen 是多选集合（键为条目 vpath）：mygo 的 Selection 支持
+	// Cmd/Ctrl 点击切换、Shift 范围选择，框架内建。
+	chosen ui.Selection[string]
+}
+
+// 云端列表抖动窗口：状态持续超过该时长才视为真实变化。删除方向短一些——
+// 已删文件的残留早清掉早好（期间重进目录会看到不存在的文件）；新增方向
+// 长一些——写入幽灵条目后还要再等它被确认删除，闪烁更久。
+const (
+	verifyAddDelay    = 4 * time.Second
+	verifyDeleteDelay = 1500 * time.Millisecond
+	// tombstoneTTL 墓碑有效期：PROPFIND 残留窗口实测达分钟级，取 1 小时。
+	// 同名文件重新上传时由 Put 直接覆盖（Put 不查墓碑），不受影响。
+	tombstoneTTL = time.Hour
+)
+
+func (p *pane) snapshotCwd() string {
+	return p.cwd
+}
+
+// ---------- 数据加载 ----------
+
+// refreshPane 后台重新加载某一栏（云端优先缓存）。
+func (a *App) refreshPane(p *pane) {
+	// loading 必须同步置位：调用点都在主线程（含左右键导航的同一帧），
+	// 若走 win.Update 异步投递，本帧 paneFiles 构建时 loading 还是 false、
+	// entries 还是旧目录，selectOnLoad 会在旧目录上被误消费
+	p.loading = true
+	p.loadErr = ""
+	cwd := p.snapshotCwd()
+	go func() {
+		entries, err := a.loadPane(p, cwd)
+		a.win.Update(func() {
+			if cwd == p.cwd { // 用户可能已切换目录
+				p.entries = entries
+				p.loading = false
+				if err != nil {
+					p.loadErr = err.Error()
+				}
+			}
+		})
+	}()
+}
+
+func (a *App) loadPane(p *pane, dir string) ([]vfs.Info, error) {
+	if p.side == "local" {
+		return a.loadLocal(dir)
+	}
+	entries, ok, err := a.store.List(context.Background(), dir)
+	if err != nil || !ok {
+		// 无缓存：直接从云端拉单层（过滤近期删除过的残留条目，同 verify）
+		cloud, cerr := a.fs.List(context.Background(), dir)
+		if cerr == nil {
+			for _, e := range cloud {
+				if a.store.Tombstoned(context.Background(), e.Path, tombstoneTTL) {
+					continue
+				}
+				_ = a.store.Put(context.Background(), e)
+			}
+		}
+		return cloud, cerr
+	}
+	return entries, err
+}
+
+func (a *App) loadLocal(dir string) ([]vfs.Info, error) {
+	d := localPath(dir)
+	items, err := os.ReadDir(d)
+	if err != nil {
+		return nil, err
+	}
+	var out []vfs.Info
+	for _, it := range items {
+		if strings.HasPrefix(it.Name(), ".") {
+			continue // 本地栏默认不显示隐藏文件
+		}
+		info, err := it.Info()
+		if err != nil {
+			continue
+		}
+		vp := it.Name()
+		if dir != "." && dir != "" {
+			vp = dir + "/" + it.Name()
+		}
+		out = append(out, vfs.Info{
+			Path: vp, Name: it.Name(), Size: info.Size(), IsDir: it.IsDir(), ModTime: info.ModTime(),
+		})
+	}
+	// 目录在前，各自按名称排序
+	sortByName(out)
+	return out, nil
+}
+
+func sortByName(entries []vfs.Info) {
+	for i := 1; i < len(entries); i++ {
+		for j := i; j > 0; j-- {
+			a, b := entries[j], entries[j-1]
+			if (a.IsDir && !b.IsDir) || (a.IsDir == b.IsDir && strings.ToLower(a.Name) < strings.ToLower(b.Name)) {
+				entries[j], entries[j-1] = entries[j-1], entries[j]
+			} else {
+				break
+			}
+		}
+	}
+}
+
+// forceRefreshCloud 手动刷新：强制以云端为准重建某目录的单层缓存。
+// 清掉该目录的缓存条目与墓碑（用户显式刷新即声明"以我看到的云端为准"），
+// 直接 PROPFIND 全量写入并更新视图，绕过确认宽限——网页端删除等应用
+// 感知不到的操作由此收敛。
+func (a *App) forceRefreshCloud(dir string) {
+	vdir := dir
+	if vdir == "." {
+		vdir = ""
+	}
+	go func() {
+		cloud, err := a.fs.List(context.Background(), dir)
+		if err != nil {
+			return // 拉取失败保留缓存，静默降级
+		}
+		a.win.Update(func() {
+			if a.cloud.cwd != dir {
+				return
+			}
+			_ = a.store.ClearDir(context.Background(), vdir)
+			for _, e := range cloud {
+				_ = a.store.Put(context.Background(), e)
+			}
+			entries, _, _ := a.store.List(context.Background(), dir)
+			a.cloud.entries = entries
+			a.cloud.selected, a.cloud.selPath = -1, ""
+			a.cloud.chosen.Clear()
+			a.cloud.tableState = nil
+		})
+	}()
+}
+
+// verifyDirAsync 后台单层校验云端目录与缓存是否一致。
+// 123 盘 LIST 有最终一致性（实测同一目录相邻两次 PROPFIND 结果可能不同，
+// 抖动窗口达数秒），单次结果不可直接采信：条目新出现/新缺失后经过
+// verifyConfirmDelay 仍维持原状态才写缓存/删除并更新视图，期间静默。
+func (a *App) verifyDirAsync(dir string) {
+	go func() {
+		cloud, err := a.fs.List(context.Background(), dir)
+		if err != nil {
+			return // 校验失败静默降级，继续用缓存
+		}
+		now := time.Now()
+		cloudSet := map[string]vfs.Info{}
+		for _, e := range cloud {
+			cloudSet[e.Path] = e
+		}
+
+		a.mu.Lock()
+		if a.verifySeen == nil {
+			a.verifySeen = map[string]map[string]int{}
+		}
+		if a.verifyMissing == nil {
+			a.verifyMissing = map[string]map[string]int{}
+		}
+		if a.verifyAt == nil {
+			a.verifyAt = map[string]map[string]time.Time{}
+		}
+		for _, m := range []map[string]map[string]int{a.verifySeen, a.verifyMissing} {
+			if m[dir] == nil {
+				m[dir] = map[string]int{}
+			}
+		}
+		if a.verifyAt[dir] == nil {
+			a.verifyAt[dir] = map[string]time.Time{}
+		}
+		seen, missing, at := a.verifySeen[dir], a.verifyMissing[dir], a.verifyAt[dir]
+		// 记录本轮每个 path 的状态与首见时间；状态翻转的路径重置计时
+		state := func(path string, inCloud bool) {
+			cur := 0
+			if inCloud {
+				cur = 1
+			}
+			prev := seen[path]
+			if prev != cur {
+				at[path] = now // 状态翻转：重新计时
+			}
+			if _, ok := at[path]; !ok {
+				at[path] = now // 首次见到
+			}
+			seen[path] = cur
+			if inCloud {
+				delete(missing, path)
+			}
+		}
+		for path := range seen {
+			if _, ok := cloudSet[path]; !ok {
+				state(path, false)
+			}
+		}
+		for path := range cloudSet {
+			state(path, true)
+		}
+		// 经过宽限期状态仍稳定（连续同一状态）的才生效。
+		// 近期在本应用删除过的条目（墓碑）即使云端 LIST 仍残留也不写入——
+		// 123 盘删除后的 PROPFIND 残留窗口达分钟级，宽限挡不住。
+		var stable []vfs.Info
+		var gone []string
+		for path, e := range cloudSet {
+			if seen[path] != 1 || now.Sub(at[path]) < verifyAddDelay {
+				continue
+			}
+			if a.store.Tombstoned(context.Background(), path, tombstoneTTL) {
+				continue
+			}
+			stable = append(stable, e)
+		}
+		cachedList, _, _ := a.store.List(context.Background(), dir)
+		for _, cur := range cachedList {
+			if _, ok := cloudSet[cur.Path]; !ok {
+				if missing[cur.Path] == 0 {
+					missing[cur.Path] = 1
+					at[cur.Path] = now
+				}
+				if now.Sub(at[cur.Path]) >= verifyDeleteDelay {
+					gone = append(gone, cur.Path)
+				}
+			}
+		}
+		a.mu.Unlock()
+
+		a.win.Update(func() {
+			if a.cloud.cwd != dir {
+				return
+			}
+			// 缓存为空（首次列目录）时直接信任云端，否则永远等不到确认
+			cached, ok, _ := a.store.List(context.Background(), dir)
+			if ok && len(cached) == 0 && len(cloud) > 0 {
+				for _, e := range cloud {
+					if a.store.Tombstoned(context.Background(), e.Path, tombstoneTTL) {
+						continue
+					}
+					_ = a.store.Put(context.Background(), e)
+				}
+			}
+			for _, e := range stable {
+				_ = a.store.Put(context.Background(), e)
+			}
+			for _, path := range gone {
+				_ = a.store.Delete(context.Background(), path)
+			}
+			entries, _, _ := a.store.List(context.Background(), dir)
+			if sameEntries(entries, a.cloud.entries) {
+				return
+			}
+			a.cloud.entries = entries
+		})
+	}()
+}
+
+func sameEntries(a, b []vfs.Info) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Path != b[i].Path || a[i].Size != b[i].Size || a[i].ETag != b[i].ETag {
+			return false
+		}
+	}
+	return true
+}
+
+// navigatePane 切换某一栏的目录。
+func (a *App) navigatePane(p *pane, dir string) {
+	// 调用点都在主线程 build 帧内（双击/上级按钮），直接改 cwd：
+	// win.Update 会把赋值排到下一帧，refreshPane 的 snapshotCwd 就读到
+	// 旧目录，加载结果与已更新的 cwd 不符而被丢弃——表现为"进了目录
+	// 但列表不刷新"
+	p.cwd = dir
+	p.query = ""
+	p.selected, p.selPath = -1, ""
+	p.chosen.Clear()
+	p.tableState = nil // 新目录：重建表状态，滚动回顶部
+	// 文件夹大小缓存按目录前缀失效：本目录与所有子目录的大小可能已变
+	prefix := p.side + "/" + dir + "/"
+	a.dirMu.Lock()
+	for k := range a.dirSizes {
+		if strings.HasPrefix(k, prefix) || k == p.side+"/"+dir {
+			delete(a.dirSizes, k)
+		}
+	}
+	a.dirMu.Unlock()
+	// 同步读缓存：命中则本帧直接换数据，无任何中间帧（SQLite 单查询 <1ms），
+	// 这是消除"返回上级闪一下"的关键——异步 refreshPane 再快也要跨 goroutine
+	// 调度，必然有 1-2 帧渲染旧目录内容。未命中（真网络拉取）才走异步。
+	if p.side == "cloud" {
+		if entries, ok, _ := a.store.List(context.Background(), dir); ok {
+			p.entries = entries
+		}
+	}
+	a.refreshPane(p)
+	if p.side == "cloud" {
+		a.verifyDirAsync(dir)
+	}
+}
+
+// searchPane 后台搜索某一栏。
+func (a *App) searchPane(p *pane) {
+	q := p.query
+	go func() {
+		var hits []vfs.Info
+		if p.side == "cloud" {
+			hits, _ = a.store.Search(context.Background(), q)
+		} else {
+			hits = searchLocal(localPath(p.cwd), q)
+		}
+		a.win.Update(func() {
+			if p.query == q {
+				p.results = hits
+				p.searching = false
+			}
+		})
+	}()
+}
+
+func searchLocal(dir, q string) []vfs.Info {
+	if dir == "/" {
+		return nil // 根全盘搜索太大，仅支持进入子目录后搜
+	}
+	var out []vfs.Info
+	filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			if err == nil && info.IsDir() && (info.Name() == ".git" || info.Name() == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.Contains(strings.ToLower(info.Name()), strings.ToLower(q)) {
+			vp := strings.TrimPrefix(path, "/")
+			out = append(out, vfs.Info{Path: vp, Name: info.Name(), Size: info.Size(), ModTime: info.ModTime()})
+		}
+		return nil
+	})
+	if len(out) > 200 {
+		out = out[:200]
+	}
+	return out
+}
+
+// stepDir 左右键目录导航：-1 回上级（已在根则不动），+1 进入最近操作
+// 栏当前选中的文件夹（文件不响应）。导航后恢复选中：进入下级默认选
+// 第一个条目，回到上级选中刚才所在的那个子目录。
+// applySelectOnLoad 目录加载完成后应用待选中项（左右键导航的恢复），
+// 匹配不到（目录刚被删等）就回落到第一项。条目还没加载出来时不消费
+// selectOnLoad（本地栏异步加载的空帧会先到这里），等加载完的那帧再应用。
+
+type cloudDrag struct{ Paths []string }
+
+// sortEntries 就地排序条目，完全按当前排序列比较（目录不特殊处理，
+// 与文件混排——Finder 的修改时间视图行为）。默认列（名称）大小写不敏感。
+// equalEntry 判断两条目在当前排序列上是否相等（倒序时相等的元素不反转）。
+
+func (p *pane) chosenEntries(entries []vfs.Info) []vfs.Info {
+	if p.chosen.Len() == 0 {
+		if p.selected >= 0 && p.selected < len(entries) {
+			return []vfs.Info{entries[p.selected]}
+		}
+		return nil
+	}
+	out := make([]vfs.Info, 0, p.chosen.Len())
+	for i, e := range entries {
+		if p.chosen.Has(e.Path) {
+			out = append(out, entries[i])
+		}
+	}
+	return out
+}
+
+// menuLook 自绘右键菜单的样式（PopoverMenu）：比系统菜单更圆润现代的
+
+func (a *App) dirSize(p *pane, e vfs.Info) (int64, bool) {
+	key := p.side + "/" + e.Path
+	a.dirMu.Lock()
+	if sz, ok := a.dirSizes[key]; ok {
+		a.dirMu.Unlock()
+		if sz < 0 {
+			return 0, false // 统计中
+		}
+		return sz, true
+	}
+	if a.dirSizes == nil {
+		a.dirSizes = map[string]int64{}
+	}
+	a.dirSizes[key] = -1
+	a.dirMu.Unlock()
+
+	side, path, win := p.side, e.Path, a.win
+	go func() {
+		var info previewDirInfo
+		if side == "local" {
+			info = statLocalDir(localPath(path))
+		} else {
+			info = statCloudDir(a.store, path)
+		}
+		a.dirMu.Lock()
+		a.dirSizes[key] = info.size
+		a.dirMu.Unlock()
+		win.Update(func() {}) // 触发重绘，让 "…" 换成数字
+	}()
+	return 0, false
+}
+
+// transferPanel 底部停靠的传输队列面板：横向排开任务，活跃在前，
+// 每项含状态图标、进度条、百分比/速度。
+
+func (a *App) dirSizeOf(side, path string) (int64, bool) {
+	a.dirMu.Lock()
+	defer a.dirMu.Unlock()
+	sz, ok := a.dirSizes[side+"/"+path]
+	if !ok || sz < 0 {
+		return 0, false
+	}
+	return sz, true
+}
+
+func (a *App) setupDrop(c *ui.Context, p *pane, col ui.Element) {
+	t := c.Theme()
+	highlight := func() {
+		if a.dragOverPane(p) {
+			col.Border(2, t.Accent)
+		}
+	}
+	if p.side == "cloud" {
+		// 接收本地栏拖出的本地绝对路径 → 上传
+		if _, over := ui.DragOver[[]string](col); over {
+			col.Border(2, t.Accent)
+		}
+		highlight()
+		if paths, ok := ui.Drop[[]string](col); ok && len(paths) > 0 {
+			a.uploadLocalPaths(paths)
+		}
+		// 接收 Finder 拖入的文件 → 上传
+		if files := col.DroppedFiles(); len(files) > 0 {
+			a.uploadLocalPaths(files)
+		}
+		if col.FileDragOver() {
+			col.Border(2, t.Accent)
+		}
+		return
+	}
+	// 本地栏：接收云端栏拖出的云端 vpath → 下载到当前本地目录
+	if _, over := ui.DragOver[cloudDrag](col); over {
+		col.Border(2, t.Accent)
+	}
+	highlight()
+	if d, ok := ui.Drop[cloudDrag](col); ok && len(d.Paths) > 0 {
+		a.downloadToPane(d.Paths)
+	}
+}
+
+// dragOverPane 判断是否有拖拽悬停在某一栏上（供两栏互相高亮；简单起见
+// 各栏只响应直接悬停在自己身上的高亮——由 setupDrop 内 DragOver 处理）。
+func (a *App) dragOverPane(p *pane) bool { return false }
+
+// uploadLocalPaths 把一组本地路径加入上传队列（目标为云端栏当前目录）。
+// downloadToPane 把云端路径下载到本地栏当前目录。
+// ---------- 文件操作 ----------

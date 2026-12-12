@@ -1,0 +1,190 @@
+// 对话框：新建文件夹、重命名、详细信息、上传/下载确认、设置。
+package app
+
+import (
+	"github.com/egoist/mygo/ui"
+	"github.com/wangs/cloudFile/app/icons"
+)
+
+func (a *App) dialogTitle(c *ui.Context, title string) {
+	ui.Text(c, title).Bold().FontSize(15).Padding(0, 0, 8, 0)
+}
+
+// dialogActions 对话框统一的底部按钮行：左侧取消，右侧主操作。
+func (a *App) dialogActions(c *ui.Context, primary string, onPrimary, onCancel func()) {
+	ui.Row(c).Gap(8).Justify(ui.End).Padding(10, 0, 0, 0).Children(func() {
+		if ui.Button(c, "取消").Clicked() {
+			onCancel()
+		}
+		if ui.PrimaryButton(c, primary).Clicked() {
+			onPrimary()
+		}
+	})
+}
+
+// dirSizeOf 只读查询文件夹大小缓存（不触发后台统计），详细信息对话框用。
+
+func (a *App) dialogs(c *ui.Context) {
+	// 新建文件夹（云端）
+	ui.Modal(c, &a.newDir, func() {
+		a.dialogTitle(c, "新建文件夹")
+		if ui.TextInput(c, &a.newDirName).Width(360).Placeholder("文件夹名称").AutoFocus().Submitted() {
+			a.createDir()
+		}
+		a.dialogActions(c, "创建", a.createDir, func() { a.newDir = false })
+	})
+	// 云端重命名
+	ui.Modal(c, &a.renameMode, func() {
+		a.dialogTitle(c, "重命名")
+		if ui.TextInput(c, &a.renameName).Width(360).Placeholder("新名称").AutoFocus().Submitted() {
+			a.applyRename()
+		}
+		a.dialogActions(c, "重命名", a.applyRename, func() { a.renameMode = false })
+	})
+	// 文件详细信息（本地/云端通用）
+	ui.Modal(c, &a.showInfo, func() {
+		t := c.Theme()
+		if a.infoEntry != nil {
+			e := *a.infoEntry
+			kind, icon := "文件", icons.File
+			if e.IsDir {
+				kind, icon = "文件夹", icons.Folder
+			}
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(0, 0, 10, 0).Children(func() {
+				ui.Icon(c, icon).Size(18, 18).TextColor(t.Accent)
+				ui.Text(c, e.Name).Bold().FontSize(15).Grow(1).SingleLine()
+				ui.Text(c, kind).TextColor(t.TextMuted)
+			})
+			ui.Column(c).Gap(2).Padding(4, 0).Children(func() {
+				a.infoRow(c, "路径", e.Path)
+				if !e.IsDir {
+					a.infoRow(c, "大小", a.fmtSize(e.Size))
+				} else if sz, ok := a.dirSizeOf(a.infoSide, e.Path); ok {
+					a.infoRow(c, "大小", a.fmtSize(sz))
+				}
+				a.infoRow(c, "修改时间", e.ModTime.Format("2006-01-02 15:04:05"))
+				if e.ETag != "" {
+					a.infoRow(c, "ETag", e.ETag)
+				}
+			})
+		}
+		ui.Row(c).Gap(8).Justify(ui.End).Padding(8, 0, 0, 0).Children(func() {
+			if ui.PrimaryButton(c, "好").Clicked() {
+				a.showInfo = false
+			}
+		})
+	})
+	// 上传后删本地确认框（说明删除语义）
+	ui.Modal(c, &a.confirmDeleteAfter, func() {
+		a.dialogTitle(c, "上传后删除本地副本？")
+		ui.Text(c, "所有文件上传成功并校验通过后，本地副本会移入废纸篓。").Wrap()
+		ui.Text(c, "如有任何一个文件失败，本地文件将全部保留。").Wrap().TextColor(c.Theme().TextMuted)
+		ui.Textf(c, "共 %d 个路径待上传。", len(a.pendingUploadPaths)).TextColor(c.Theme().TextMuted)
+		a.dialogActions(c, "开始上传", a.confirmDeleteAfterUpload, func() {
+			a.confirmDeleteAfter = false
+			a.pendingUploadPaths = nil
+		})
+	})
+	// 下载（文件或整个文件夹回本地；删云端副本请手动操作）
+	ui.Modal(c, &a.confirmMigrate, func() {
+		a.dialogTitle(c, "下载到本地")
+		if len(a.migratePaths) == 1 {
+			ui.Textf(c, "将把 %s 下载到所选位置。", a.migratePaths[0]).Wrap()
+		} else {
+			ui.Textf(c, "将把 %d 项下载到所选位置。", len(a.migratePaths)).Wrap()
+		}
+		ui.Text(c, "文件夹会递归下载整个目录树，下载并校验完成后可在云端栏手动删除副本。").Wrap().TextColor(c.Theme().TextMuted)
+		a.dialogActions(c, "下载", func() {
+			a.confirmMigrate = false
+			a.startMigrate(false)
+		}, func() { a.confirmMigrate = false })
+	})
+	// 设置：文件（本地启动目录）+ 扩展 → AI → 通过 MCP 连接的代理
+	ui.Modal(c, &a.showMCPSet, func() {
+		t := c.Theme()
+		ui.Column(c).Width(560).Children(func() {
+			// 标题 + 关闭
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(0, 0, 12, 0).Children(func() {
+				ui.Icon(c, icons.Gear).Size(16, 16).TextColor(t.TextMuted)
+				ui.Text(c, "设置").Bold().FontSize(15)
+				ui.Spacer(c)
+				if ui.Button(c.Key("settings-close"), "×").Clicked() {
+					a.showMCPSet = false
+				}
+			})
+			ui.Scroll(c).MaxHeight(460).Children(func() {
+				ui.Column(c).Fill().Gap(2).Children(func() {
+					a.settingsSection(c, "文件")
+					a.settingsRow(c, "启动时打开的本地目录", "留空打开主目录。下次启动生效，保存后立即切换。", func() {
+						ui.TextInput(c, &a.startDirText).Grow(1).Shrink(1).Placeholder(mustHome())
+						if ui.Button(c, "选择…").Clicked() {
+							a.pickStartDir()
+						}
+					})
+					a.settingsSection(c, "缓存")
+					a.settingsRow(c, "启动时自动校验范围", "下次启动生效。手动重建索引时始终整树拉取。", func() {
+						sel := ui.SelectBase(c, &a.cfg.VerifyMode)
+						label := map[string]string{"three": "根目录起三层", "tree": "整树一次拉取"}
+						sel.Trigger.Fill().Padding(6, 10).Radius(6).Background(t.Surface).Border(1, t.Border).
+							Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, label[a.cfg.VerifyMode]).SingleLine()
+							ui.Text(c, "▾").TextColor(t.TextMuted)
+						})
+						sel.Popup(func(panel ui.Element) {
+							panel.Padding(4).Background(t.Surface).Border(1, t.Border)
+							for _, mode := range []string{"three", "tree"} {
+								item := sel.Item(mode).Padding(6, 12)
+								if item.Highlighted() {
+									item.Background(t.Accent)
+								}
+								item.Children(func() { ui.Text(c, label[mode]) })
+							}
+						})
+					})
+					a.settingsRow(c, "文本预览大小上限 (MB)", "空格预览文本/代码文件的最大体积，超过只提示不预览。", func() {
+						ui.TextInput(c, &a.previewMBText).Width(80)
+					})
+					a.settingsSection(c, "扩展 · AI")
+					a.settingsRow(c, "通过 MCP 连接的代理", "开启后，AI 代理可以通过本地 MCP 接口浏览和传输文件。", func() {
+						ui.Switch(c, &a.cfg.MCPEnabled)
+					})
+					if a.cfg.MCPEnabled {
+						a.settingsRow(c, "端口", "MCP 服务监听的本地端口（仅 127.0.0.1）。", func() {
+							ui.TextInput(c, &a.mcpPortText).Width(120)
+						})
+					}
+					ui.Row(c).Gap(8).Justify(ui.End).Padding(12, 0, 0, 0).Children(func() {
+						if ui.Button(c, "取消").Clicked() {
+							a.showMCPSet = false
+						}
+						if ui.PrimaryButton(c, "保存").Clicked() {
+							a.saveMCPSettings()
+						}
+					})
+				})
+			})
+		})
+	})
+}
+
+// settingsSection 设置对话框的分区标题：小号加粗 + 下分隔线。
+func (a *App) settingsSection(c *ui.Context, title string) {
+	t := c.Theme()
+	ui.Column(c).Gap(4).Padding(10, 0, 4, 0).Children(func() {
+		ui.Text(c, title).FontSize(12).Bold().TextColor(t.TextMuted)
+		ui.Box(c).FillWidth().Height(1).Background(t.Border)
+	})
+}
+
+// settingsRow 设置对话框的一行：左侧标题+说明，右侧控件（控件区约
+// 200 DIP，路径输入等长内容用 Shrink 自缩的走 Grow 覆盖）。
+func (a *App) settingsRow(c *ui.Context, title, desc string, control func()) {
+	t := c.Theme()
+	ui.Row(c).Gap(16).Padding(6, 0).AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Gap(4).Grow(1).Children(func() {
+			ui.Text(c, title)
+			ui.Text(c, desc).FontSize(11).TextColor(t.TextMuted).Wrap()
+		})
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(control)
+	})
+}
