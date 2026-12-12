@@ -2,5 +2,8 @@
   "name": "cloudFile",
   "identifier": "com.wangs.cloudfile",
   "main": "./cmd/cloudfile",
-  "out": "build"
+  "out": "build",
+  "macos": {
+    "icon": "resources/logo.icns"
+  }
 }
