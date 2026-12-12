@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/wangs/cloudFile/app/icons"
 	"github.com/wangs/cloudFile/cache"
 	"github.com/wangs/cloudFile/config"
 	"github.com/wangs/cloudFile/mcp"
@@ -548,8 +549,8 @@ func (a *App) view(c *ui.Context) {
 	ui.Column(c).Fill().Children(func() {
 		a.toolbar(c)
 		ui.Row(c).Grow(1).Children(func() {
-			a.paneView(c, a.local, "本地文件", "💾")
-			a.paneView(c, a.cloud, "123 网盘", "☁️")
+			a.paneView(c, a.local, "本地文件", icons.Disk)
+			a.paneView(c, a.cloud, "123 网盘", icons.Cloud)
 		})
 		// 传输面板停靠在窗口底部（进度/记录两个 Tab），工具栏"传输"按钮切换显示/隐藏
 		if a.showTrans {
@@ -585,14 +586,15 @@ type cloudDrag struct{ Paths []string }
 // paneView 一侧栏：标题行 + 操作按钮 + 文件表 + 状态行。
 // 整栏是对方的放置目标：本地栏接收云端拖出（下载），云端栏接收本地拖出（上传）
 // 与 Finder 拖入的文件。
-func (a *App) paneView(c *ui.Context, p *pane, title, icon string) {
+func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 	t := c.Theme()
 	col := ui.Column(c).Grow(1).Fill().MinWidth(360).Border(1, t.Border)
 	a.setupDrop(c, p, col)
 	col.Children(func() {
 		// 栏头
-		ui.Row(c).Padding(8, 12).Gap(8).Children(func() {
-			ui.Textf(c, "%s %s", icon, title).Bold()
+		ui.Row(c).Padding(8, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, icon).Size(16, 16).TextColor(t.Accent)
+			ui.Text(c, title).Bold()
 			if p.loading {
 				ui.Spinner(c)
 			}
@@ -715,11 +717,14 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		cell.Children(func() {
 			switch col {
 			case 0:
-				prefix := "📄 "
+				ic := icons.FileIcon(e.Name)
 				if e.IsDir {
-					prefix = "📁 "
+					ic = icons.FolderIcon(e.Name)
 				}
-				ui.Textf(c, "%s%s", prefix, e.Name).SingleLine()
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, ic).Size(15, 15)
+					ui.Text(c, e.Name).SingleLine()
+				})
 			case 1:
 				if !e.IsDir {
 					ui.Text(c, a.fmtSize(e.Size))
@@ -1091,19 +1096,19 @@ func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
 	stateText, stateColor := a.transState(tk, t)
 	ui.Column(c).Width(220).Padding(8, 10).Gap(4).Border(1, t.Border).Background(t.Surface).Children(func() {
 		// 第一行：状态图标 + 文件名
-		ui.Row(c).Gap(6).Children(func() {
-			icon, iconColor := "⬆", t.Accent
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ic, iconColor := icons.Upload, t.Accent
 			switch {
 			case tk.Kind == "download":
-				icon, iconColor = "⬇", t.Accent
+				ic, iconColor = icons.Download, t.Accent
 			case tk.State == transfer.StateDone:
-				icon, iconColor = "✓", t.Success
+				ic, iconColor = icons.Check, t.Success
 			case tk.State == transfer.StateFailed:
-				icon, iconColor = "✕", t.Danger
+				ic, iconColor = icons.X, t.Danger
 			case tk.State == transfer.StateCanceled:
-				icon, iconColor = "—", t.TextMuted
+				ic, iconColor = icons.Dash, t.TextMuted
 			}
-			ui.Text(c, icon).TextColor(iconColor)
+			ui.Icon(c, ic).Size(14, 14).TextColor(iconColor)
 			ui.Text(c, filepath.Base(tk.Remote)).Grow(1).SingleLine()
 		})
 		// 中间：进度（进行中）或错误信息（失败）
@@ -1230,19 +1235,19 @@ func (a *App) historyCard(c *ui.Context, tk transfer.Task) {
 		when = time.Now()
 	}
 	ui.Column(c).Width(220).Padding(8, 10).Gap(4).Border(1, t.Border).Background(t.Surface).Children(func() {
-		ui.Row(c).Gap(6).Children(func() {
-			icon, iconColor := "⬆", t.Accent
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ic, iconColor := icons.Upload, t.Accent
 			switch {
 			case tk.Kind == "download":
-				icon, iconColor = "⬇", t.Accent
+				ic, iconColor = icons.Download, t.Accent
 			case tk.State == transfer.StateDone:
-				icon, iconColor = "✓", t.Success
+				ic, iconColor = icons.Check, t.Success
 			case tk.State == transfer.StateFailed:
-				icon, iconColor = "✕", t.Danger
+				ic, iconColor = icons.X, t.Danger
 			case tk.State == transfer.StateCanceled:
-				icon, iconColor = "—", t.TextMuted
+				ic, iconColor = icons.Dash, t.TextMuted
 			}
-			ui.Text(c, icon).TextColor(iconColor)
+			ui.Icon(c, ic).Size(14, 14).TextColor(iconColor)
 			name := filepath.Base(tk.Remote)
 			if tk.Kind == "upload" {
 				name = filepath.Base(tk.Local)
