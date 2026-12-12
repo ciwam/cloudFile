@@ -62,6 +62,9 @@ do_run() {
   echo "==> mygo dev（编译后直接打开窗口，退出应用或 Ctrl+C 结束）"
   # -sign 指定稳定的自签证书：ad-hoc 签名每次构建都变，Keychain 的
   # "始终允许"授权会随之失效，每次都要重新输密码
+  # CLOUDFILE_KEY_FILE：dev 重编译频繁，凭据加密密钥改存文件，避免每次
+  # 启动弹 Keychain 授权框（生产 .app 不设置，仍走 Keychain）
+  export CLOUDFILE_KEY_FILE=1
   local rc=0
   go tool mygo dev -sign "cloudFile Dev" || rc=$?
 

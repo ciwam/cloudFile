@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 
 	"github.com/egoist/mygo"
 
@@ -55,7 +57,13 @@ func Open(cs *cache.Store) (*Store, error) {
 }
 
 // loadOrCreateKey 从系统级存储读密钥，没有则生成并写入。
+// 开发模式（CLOUDFILE_KEY_FILE=1）改存本地文件：dev watch 每次重编译
+// 二进制变化，Keychain ACL 按二进制身份放行，会每次弹"允许访问"授权框
+// 打断启动；文件密钥与缓存库同目录（0600），生产 .app 仍走 Keychain。
 func loadOrCreateKey() ([]byte, error) {
+	if os.Getenv("CLOUDFILE_KEY_FILE") == "1" {
+		return loadOrCreateKeyFile()
+	}
 	if b, err := mygo.Secrets.Get(secretKey); err == nil && len(b) == 32 {
 		return b, nil
 	}
@@ -65,6 +73,46 @@ func loadOrCreateKey() ([]byte, error) {
 	}
 	if err := mygo.Secrets.Set(secretKey, key); err != nil {
 		return nil, fmt.Errorf("密钥写入系统存储失败: %w", err)
+	}
+	return key, nil
+}
+
+// keyFilePath 文件密钥路径（与缓存库同目录）。
+func keyFilePath() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		dir = os.TempDir()
+	}
+	p := filepath.Join(dir, "cloudFile")
+	if err := os.MkdirAll(p, 0o700); err != nil {
+		p = os.TempDir()
+	}
+	return filepath.Join(p, "key.bin"), nil
+}
+
+// loadOrCreateKeyFile 文件密钥：没有则先试从 Keychain 迁移（可能弹一次
+// 授权框），再不行生成新密钥写入文件。
+func loadOrCreateKeyFile() ([]byte, error) {
+	path, err := keyFilePath()
+	if err != nil {
+		return nil, err
+	}
+	if b, err := os.ReadFile(path); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	// 文件没有：先试 Keychain 里的（迁移，不再依赖它）
+	if b, err := mygo.Secrets.Get(secretKey); err == nil && len(b) == 32 {
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			return nil, err
+		}
+		return b, nil
+	}
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(path, key, 0o600); err != nil {
+		return nil, err
 	}
 	return key, nil
 }
