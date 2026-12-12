@@ -72,12 +72,18 @@ type App struct {
 	showInfo  bool // 文件详细信息对话框
 	infoEntry *vfs.Info
 
+	// 空格预览（QuickLook 风格）：选中文件按空格弹出，再按空格或 Esc 关闭
+	preview     previewState
+	previewSeq  int // 加载序号：取消过期加载结果
+
 	confirmDeleteAfter bool
 	pendingUploadPaths []string
 	confirmMigrate     bool
 	migratePaths       []string // 待下载的云端路径（多选时可多个）
 
 	showTrans bool
+
+	lastPane string // 最近被操作的栏（"local"/"cloud"）：空格预览的目标
 
 	panelKind    int             // 底部面板：0=进度 1=记录 2=索引
 	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
@@ -950,7 +956,13 @@ func (a *App) view(c *ui.Context) {
 			a.paneView(c, a.cloud, "123 网盘", icons.Cloud)
 		})
 	}
+	// 空格预览：QuickLook 习惯——选中文件按空格弹出，开着时再按关闭。
+	// 焦点元素（输入框等）吃掉的空格不会到这里。
+	if c.Shortcut(0, ui.KeySpace) {
+		a.togglePreview()
+	}
 	a.dialogs(c)
+	a.previewView(c)
 }
 
 // toolbar 顶部全局工具栏（作用于选中的一侧；简化：云端操作放云端栏头）。
@@ -1232,6 +1244,7 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 	}
 	if sel != p.selected {
 		p.selected = sel
+		a.lastPane = p.side
 		if sel >= 0 && sel < n {
 			p.selPath = entries[sel].Path
 		}
