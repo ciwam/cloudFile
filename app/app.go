@@ -35,6 +35,11 @@ type pane struct {
 	searching bool
 	selected  int    // 表格选中行
 	selPath   string // 选中项 vpath
+
+	// tableState 跨帧持有：mygo 的 List/Table 要求每帧用同一个
+	// ListState，每帧新建会把列表当成"刚换的新列表"，用户滚动被丢弃
+	// （表现为触控板滑动无效、画面回弹）。导航到新目录时置 nil 重建。
+	tableState *ui.ListState
 }
 
 // App 主应用状态。
@@ -452,6 +457,8 @@ func (a *App) navigatePane(p *pane, dir string) {
 	// 但列表不刷新"
 	p.cwd = dir
 	p.query = ""
+	p.selected, p.selPath = -1, ""
+	p.tableState = nil // 新目录：重建表状态，滚动回顶部
 	a.refreshPane(p)
 	if p.side == "cloud" {
 		a.verifyDirAsync(dir)
@@ -615,7 +622,12 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 	}
 	n := len(entries)
 	sel := p.selected
-	state := &ui.ListState{Selected: &sel}
+	if p.tableState == nil {
+		p.tableState = &ui.ListState{Selected: &sel}
+	} else {
+		p.tableState.Selected = &sel
+	}
+	state := p.tableState
 	// 拖出行：本地栏拖出本地绝对路径（FileData 可直接给 Finder/云端栏），
 	// 云端栏拖出云端 vpath（由本栏或对栏的 Drop 接收）
 	state.DragRows = func(rows []int) any {
