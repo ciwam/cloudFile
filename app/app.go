@@ -51,6 +51,11 @@ type App struct {
 	// 对话框状态
 	newDir     bool // 新建文件夹（云端栏）
 	newDirName string
+	renameMode bool // 云端重命名
+	renameName string
+
+	showInfo  bool      // 文件详细信息对话框
+	infoEntry *vfs.Info
 
 	confirmDeleteAfter bool
 	pendingUploadPaths []string
@@ -658,8 +663,9 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 	if ui.Table(c, state, cols, n, func(row, col int) {
 		e := entries[row]
 		// 双击在行上直接触发打开（不依赖选中状态，避免双击先选中、
-		// 下一帧才提交导致的"要点两次"）
-		if ui.Box(c).FillWidth().Children(func() {
+		// 下一帧才提交导致的"要点两次"）；右键菜单挂在单元格上
+		cell := ui.Box(c).FillWidth()
+		cell.Children(func() {
 			switch col {
 			case 0:
 				prefix := "📄 "
@@ -674,7 +680,9 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 			case 2:
 				ui.Text(c, e.ModTime.Format("2006-01-02 15:04"))
 			}
-		}).RowDoubleClicked() {
+		})
+		a.rowContextMenu(cell, p, e)
+		if cell.RowDoubleClicked() {
 			openRow = row
 		}
 	}).Grow(1).Fill().Submitted() {
@@ -696,6 +704,148 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 			a.openLocalFile(e.Path)
 		}
 	}
+}
+
+// rowContextMenu 给行单元格挂右键菜单。本地栏：打开/上传/上传并删本地/
+// 在 Finder 中显示/移到废纸篓/显示简介；云端栏：下载/回迁/重命名/删除/
+// 详细信息。
+func (a *App) rowContextMenu(cell ui.Element, p *pane, e vfs.Info) {
+	// 右键一个未选中的行先选中它（Finder 习惯），菜单按该行操作
+	if p.selPath != e.Path {
+		for i, en := range p.entries {
+			if en.Path == e.Path {
+				p.selected = i
+				p.selPath = e.Path
+				break
+			}
+		}
+	}
+	if p.side == "local" {
+		cell.ContextMenu(func(m *ui.Menu) { a.localMenuItems(m, e) })
+	} else {
+		cell.ContextMenu(func(m *ui.Menu) { a.cloudMenuItems(m, e) })
+	}
+}
+
+// localMenuItems 本地栏行右键菜单项。
+func (a *App) localMenuItems(m *ui.Menu, e vfs.Info) {
+	item := func(label string, fn func()) {
+		if m.Item(label).Chosen() {
+			logf("[menu] chosen %q for %s", label, e.Name)
+			fn()
+		}
+	}
+	if e.IsDir {
+		item("打开", func() { a.navigatePane(a.local, e.Path) })
+	} else {
+		item("打开", func() { a.openLocalFile(e.Path) })
+	}
+	item("上传到云端", func() {
+		a.uploadPath(localPath(e.Path), a.cloud.cwd, false)
+		a.showTrans = true
+	})
+	item("上传并删本地", func() {
+		a.uploadPath(localPath(e.Path), a.cloud.cwd, true)
+		a.showTrans = true
+	})
+	m.Separator()
+	item("在 Finder 中显示", func() { mygo.Shell.OpenPath(filepath.Dir(localPath(e.Path))) })
+	item("移到废纸篓", func() { a.trashLocalEntry(e) })
+	m.Separator()
+	item("显示简介", func() {
+		ie := e
+		a.win.Update(func() { a.infoEntry = &ie; a.showInfo = true })
+	})
+}
+
+// cloudMenuItems 云端栏行右键菜单项。
+func (a *App) cloudMenuItems(m *ui.Menu, e vfs.Info) {
+	item := func(label string, fn func()) {
+		if m.Item(label).Chosen() {
+			logf("[menu] chosen %q for %s", label, e.Name)
+			fn()
+		}
+	}
+	if !e.IsDir {
+		item("下载", func() {
+			a.downloadToPane([]string{e.Path})
+			a.showTrans = true
+		})
+	}
+	item("回迁…", func() {
+		a.migratePath = e.Path
+		a.confirmMigrate = true
+	})
+	m.Separator()
+	item("重命名…", func() { a.renameMode, a.renameName = true, e.Name })
+	item("删除", func() { a.deleteCloudEntry(e) })
+	m.Separator()
+	item("详细信息", func() {
+		ie := e
+		a.win.Update(func() { a.infoEntry = &ie; a.showInfo = true })
+	})
+}
+
+// trashLocalEntry 把本地条目移入废纸篓并刷新本地栏。
+func (a *App) trashLocalEntry(e vfs.Info) {
+	go func() {
+		if err := transfer.TrashLocal(localPath(e.Path)); err != nil {
+			logf("移到废纸篓失败 %s: %v", e.Path, err)
+			return
+		}
+		a.win.Update(func() { a.refreshPane(a.local) })
+	}()
+}
+
+// deleteCloudEntry 删除云端条目（递归）并同步缓存、刷新云端栏。
+func (a *App) deleteCloudEntry(e vfs.Info) {
+	go func() {
+		if err := a.fs.Delete(context.Background(), e.Path); err != nil {
+			logf("删除失败 %s: %v", e.Path, err)
+			return
+		}
+		_ = a.store.Delete(context.Background(), e.Path)
+		a.win.Update(func() { a.refreshPane(a.cloud) })
+	}()
+}
+
+// applyRename 应用云端重命名：vfs.Rename + 缓存级联 + 刷新。
+func (a *App) applyRename() {
+	a.renameMode = false
+	name := strings.TrimSpace(a.renameName)
+	if name == "" || a.cloud.selPath == "" || name == filepath.Base(a.cloud.selPath) {
+		return
+	}
+	old := a.cloud.selPath
+	dir := old
+	if i := strings.LastIndex(old, "/"); i >= 0 {
+		dir = old[:i]
+	} else {
+		dir = "."
+	}
+	var target string
+	if dir == "." {
+		target = name
+	} else {
+		target = dir + "/" + name
+	}
+	go func() {
+		if err := a.fs.Rename(context.Background(), old, target); err != nil {
+			logf("重命名失败 %s → %s: %v", old, target, err)
+			return
+		}
+		_ = a.store.Rename(context.Background(), old, target)
+		a.win.Update(func() { a.refreshPane(a.cloud) })
+	}()
+}
+
+// infoRow 详细信息对话框里的键值行。
+func (a *App) infoRow(c *ui.Context, key, val string) {
+	t := c.Theme()
+	ui.Row(c).Gap(12).Children(func() {
+		ui.Textf(c, "%s：", key).TextColor(t.TextMuted).SingleLine()
+		ui.Text(c, val).Grow(1).SingleLine()
+	})
 }
 
 func (a *App) fmtSize(n int64) string {
@@ -1233,6 +1383,50 @@ func (a *App) dialogs(c *ui.Context) {
 			}
 			if ui.PrimaryButton(c, "创建").Clicked() {
 				a.createDir()
+			}
+		})
+	})
+	// 云端重命名
+	ui.Modal(c, &a.renameMode, func() {
+		ui.Text(c, "重命名").Bold()
+		if ui.TextInput(c, &a.renameName).Placeholder("新名称").AutoFocus().Submitted() {
+			a.applyRename()
+		}
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.Button(c, "取消").Clicked() {
+				a.renameMode = false
+			}
+			if ui.PrimaryButton(c, "重命名").Clicked() {
+				a.applyRename()
+			}
+		})
+	})
+	// 文件详细信息（本地/云端通用）
+	ui.Modal(c, &a.showInfo, func() {
+		t := c.Theme()
+		if a.infoEntry != nil {
+			e := *a.infoEntry
+			kind := "文件"
+			if e.IsDir {
+				kind = "文件夹"
+			}
+			ui.Textf(c, "%s — %s", kind, e.Name).Bold().SingleLine()
+			ui.Column(c).Gap(4).Padding(8, 0).Children(func() {
+				a.infoRow(c, "名称", e.Name)
+				a.infoRow(c, "路径", e.Path)
+				if !e.IsDir {
+					a.infoRow(c, "大小", a.fmtSize(e.Size))
+				}
+				a.infoRow(c, "修改时间", e.ModTime.Format("2006-01-02 15:04:05"))
+				if e.ETag != "" {
+					a.infoRow(c, "ETag", e.ETag)
+				}
+			})
+			_ = t
+		}
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.PrimaryButton(c, "好").Clicked() {
+				a.showInfo = false
 			}
 		})
 	})

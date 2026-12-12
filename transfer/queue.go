@@ -426,6 +426,11 @@ func (q *Queue) ClearFinished() {
 }
 
 // trashLocal 删除本地文件进废纸篓（macOS）；失败时退回直接删除由调用方决定，这里只尝试废纸篓。
+// TrashLocal 把本地文件/目录移入废纸篓（macOS）。
+func TrashLocal(path string) error {
+	return trashDarwin(path)
+}
+
 func trashLocal(path string) error {
 	return trashDarwin(path)
 }
