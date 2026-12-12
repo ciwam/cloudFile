@@ -56,6 +56,8 @@ type App struct {
 	migratePaths       []string // 待下载的云端路径（多选时可多个）
 	confirmDeleteCloud bool     // 云端删除确认框（WebDAV 删除即永久丢失）
 	deleteCloudPaths   []vfs.Info
+	confirmQuit        bool // 传输中退出确认框（OnBeforeQuit 拦下后弹）
+	quitPendingCount   int  // 确认框显示的任务数
 
 	showTrans bool
 
@@ -168,6 +170,19 @@ func Run(fs vfs.FS, store *cache.Store, cloudName string) error {
 		a.refreshPane(a.local)
 		a.refreshPane(a.cloud)
 		a.startupCloudSync()
+	})
+	// 传输中退出确认：拦下第一次退出请求，弹确认框（confirmQuit），用户
+	// 确认"仍要退出"再调 Quit（第二次不再拦，见 confirmQuit 判断）。
+	// SessionEnding（注销/关机）不能拦也不该拦。
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if e.SessionEnding || a.confirmQuit {
+			return
+		}
+		if n := a.tq.ActiveCount(); n > 0 {
+			e.PreventDefault()
+			a.quitPendingCount = n
+			a.win.Update(func() { a.confirmQuit = true })
+		}
 	})
 	return mygo.App.Run()
 }

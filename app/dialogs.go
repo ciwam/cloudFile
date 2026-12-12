@@ -2,6 +2,7 @@
 package app
 
 import (
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/wangs/cloudFile/app/icons"
 )
@@ -124,6 +125,21 @@ func (a *App) dialogs(c *ui.Context) {
 		}, func() {
 			a.confirmDeleteCloud = false
 			a.deleteCloudPaths = nil
+		})
+	})
+	// 传输中退出确认：OnBeforeQuit 拦下后弹；"仍要退出"置标志再 Quit
+	ui.Modal(c, &a.confirmQuit, func() {
+		t := c.Theme()
+		a.dialogTitle(c, "还有传输任务在进行")
+		ui.Textf(c, "有 %d 个传输任务未完成，退出后任务将中断（云端可能留下不完整文件）。", a.quitPendingCount).Wrap()
+		ui.Text(c, "确定要退出吗？").Wrap().TextColor(t.Danger)
+		a.dialogActions(c, "仍要退出", func() {
+			a.confirmQuit = false
+			logf("[退出] 用户确认带任务退出（%d 个进行中）", a.quitPendingCount)
+			mygo.App.Quit()
+		}, func() {
+			a.confirmQuit = false
+			logf("[退出] 用户取消退出（%d 个任务进行中）", a.quitPendingCount)
 		})
 	})
 	// 设置：文件（本地启动目录）+ 扩展 → AI → 通过 MCP 连接的代理
