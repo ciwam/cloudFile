@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -188,7 +189,10 @@ func (a *App) mcpUpload(remotePath, localPath string) (any, error) {
 		info = &vfs.Info{Path: remotePath, Name: name, Size: st.Size(), ModTime: time.Now()}
 	}
 	_ = a.store.Put(context.Background(), *info)
-	a.win.Update(func() { a.refreshPane(a.cloud) })
+	a.win.Update(func() {
+		a.showTrans = true // MCP 触发的传输也展示进度面板
+		a.refreshPane(a.cloud)
+	})
 	return info, nil
 }
 
@@ -203,6 +207,7 @@ func (a *App) mcpDownload(remotePath, destPath string) (any, error) {
 	// 复用传输队列：走 CDN 截断重试 + 完成回调（自动同步本地栏）
 	done := make(chan error, 1)
 	a.win.Update(func() {
+		a.showTrans = true // MCP 触发的传输也展示进度面板
 		tk := a.tq.EnqueueDownload(remotePath, destPath, st.Size)
 		go func() {
 			for range 600 { // 最多等 5 分钟
@@ -698,58 +703,151 @@ func (a *App) fmtSize(n int64) string {
 	}
 }
 
-// transferPanel 右侧传输队列面板。
+// transferPanel 右侧传输队列面板：活跃任务置顶，每项含状态图标、
+// 进度条、百分比/速度/剩余时间。
 func (a *App) transferPanel(c *ui.Context) {
+	t := c.Theme()
 	tasks := a.tq.Tasks()
 	active := a.tq.ActiveCount()
-	ui.Column(c).Width(280).Border(1, c.Theme().Border).Children(func() {
-		ui.Row(c).Padding(8, 12).Children(func() {
-			ui.Textf(c, "传输 (%d 个进行中)", active).Bold()
+
+	// 活跃（进行中/等待）在前，其后按状态：失败 > 完成 > 取消
+	rank := func(tk transfer.Task) int {
+		switch tk.State {
+		case transfer.StateRunning, transfer.StateVerifying, transfer.StatePending:
+			return 0
+		case transfer.StateFailed:
+			return 1
+		case transfer.StateDone:
+			return 2
+		default:
+			return 3
+		}
+	}
+	sorted := make([]transfer.Task, len(tasks))
+	copy(sorted, tasks)
+	sort.SliceStable(sorted, func(i, j int) bool { return rank(sorted[i]) < rank(sorted[j]) })
+
+	ui.Column(c).Width(300).Border(1, t.Border).Background(t.Background).Children(func() {
+		// 标题栏
+		ui.Row(c).Padding(10, 14).Gap(6).Children(func() {
+			if active > 0 {
+				ui.Spinner(c)
+			}
+			ui.Textf(c, "传输").Bold()
+			if active > 0 {
+				ui.Textf(c, "%d 个进行中", active).TextColor(t.TextMuted)
+			} else {
+				ui.Text(c, "全部完成").TextColor(t.Success)
+			}
 			ui.Spacer(c)
 			if ui.Button(c.Key("trans-close"), "×").Clicked() {
 				a.showTrans = false
 			}
 		})
-		ui.List(c, nil, len(tasks), func(i int) {
-			tk := tasks[i]
-			ui.Column(c).Padding(6, 12).Gap(4).Children(func() {
-				ui.Row(c).Gap(6).Children(func() {
-					icon := "⬆"
-					if tk.Kind == "download" {
-						icon = "⬇"
-					}
-					ui.Textf(c, "%s %s", icon, filepath.Base(tk.Remote)).SingleLine()
-				})
-				switch tk.State {
-				case transfer.StateDone:
-					ui.Text(c, "完成 ✓").TextColor(c.Theme().Accent)
-				case transfer.StateFailed, transfer.StateCanceled:
-					ui.Text(c, tk.Err).TextColor(c.Theme().Danger).Wrap()
-				case transfer.StateRunning, transfer.StateVerifying:
-					if tk.Size > 0 {
-						ui.Progress(c, float64(tk.Done)/float64(tk.Size))
-						ui.Textf(c, "%s / %s", a.fmtSize(tk.Done), a.fmtSize(tk.Size)).FontSize(11).TextColor(c.Theme().TextMuted)
-					} else {
-						ui.Progress(c, -1)
-					}
-				default:
-					ui.Text(c, "等待中…").TextColor(c.Theme().TextMuted)
-				}
-				ui.Row(c).Gap(8).Children(func() {
-					if tk.State == transfer.StateRunning || tk.State == transfer.StatePending {
-						if ui.Button(c.Key(fmt.Sprintf("cancel-%d", tk.ID)), "取消").Clicked() {
-							a.tq.Cancel(tk.ID)
-						}
-					}
-				})
+		if len(sorted) == 0 {
+			ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Padding(24).Children(func() {
+				ui.Text(c, "暂无传输任务").TextColor(t.TextMuted)
 			})
-		}).Grow(1)
-		ui.Row(c).Padding(6, 12).Children(func() {
+		} else {
+			ui.List(c, nil, len(sorted), func(i int) {
+				a.transferRow(c, sorted[i])
+			}).Grow(1)
+		}
+		// 底部操作
+		ui.Row(c).Padding(8, 14).Gap(8).Border(1, t.Border).Children(func() {
+			ui.Spacer(c)
 			if ui.Button(c.Key("clear"), "清除已完成").Clicked() {
 				a.tq.ClearFinished()
 			}
 		})
 	})
+}
+
+// transferRow 单个传输任务行。
+func (a *App) transferRow(c *ui.Context, tk transfer.Task) {
+	t := c.Theme()
+	stateText, stateColor := a.transState(tk, t)
+	ui.Column(c).Padding(8, 14).Gap(4).Border(0, t.Border).Children(func() {
+		// 第一行：状态图标 + 文件名 + 状态
+		ui.Row(c).Gap(8).Children(func() {
+			icon, iconColor := "⬆", t.Accent
+			switch {
+			case tk.Kind == "download":
+				icon, iconColor = "⬇", t.Accent
+			case tk.State == transfer.StateDone:
+				icon, iconColor = "✓", t.Success
+			case tk.State == transfer.StateFailed:
+				icon, iconColor = "✕", t.Danger
+			case tk.State == transfer.StateCanceled:
+				icon, iconColor = "—", t.TextMuted
+			}
+			ui.Text(c, icon).TextColor(iconColor)
+			ui.Text(c, filepath.Base(tk.Remote)).Grow(1).SingleLine()
+			ui.Text(c, stateText).TextColor(stateColor).SingleLine()
+		})
+		// 第二行：进度（进行中）或错误信息（失败）
+		switch tk.State {
+		case transfer.StateRunning, transfer.StateVerifying:
+			if tk.Size > 0 {
+				frac := float64(tk.Done) / float64(tk.Size)
+				ui.Progress(c, frac).Height(4)
+				speed := a.transSpeed(tk)
+				ui.Row(c).Gap(8).Children(func() {
+					ui.Textf(c, "%s / %s", a.fmtSize(tk.Done), a.fmtSize(tk.Size)).FontSize(11).TextColor(t.TextMuted)
+					ui.Spacer(c)
+					if speed != "" {
+						ui.Text(c, speed).FontSize(11).TextColor(t.TextMuted).SingleLine()
+					} else {
+						ui.Textf(c, "%.0f%%", frac*100).FontSize(11).TextColor(t.TextMuted)
+					}
+				})
+			} else {
+				ui.Progress(c, -1).Height(4)
+			}
+		case transfer.StateFailed:
+			if tk.Err != "" {
+				ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Wrap()
+			}
+		}
+		// 第三行：取消按钮（仅活跃任务）
+		if tk.State == transfer.StateRunning || tk.State == transfer.StatePending {
+			ui.Row(c).Justify(ui.End).Children(func() {
+				if ui.Button(c.Key(fmt.Sprintf("cancel-%d", tk.ID)), "取消").Clicked() {
+					a.tq.Cancel(tk.ID)
+				}
+			})
+		}
+	})
+}
+
+// transState 任务状态文案与颜色。
+func (a *App) transState(tk transfer.Task, t *ui.Theme) (string, ui.Color) {
+	switch tk.State {
+	case transfer.StateDone:
+		return "完成", t.Success
+	case transfer.StateFailed:
+		return "失败", t.Danger
+	case transfer.StateCanceled:
+		return "已取消", t.TextMuted
+	case transfer.StatePending:
+		return "等待中", t.TextMuted
+	case transfer.StateVerifying:
+		return "校验中", t.TextMuted
+	default:
+		return "", t.TextMuted
+	}
+}
+
+// transSpeed 任务进行中的传输速度（基于 StartedAt 平均速度）。
+func (a *App) transSpeed(tk transfer.Task) string {
+	if tk.StartedAt.IsZero() || tk.Done <= 0 {
+		return ""
+	}
+	secs := time.Since(tk.StartedAt).Seconds()
+	if secs < 1 {
+		return ""
+	}
+	return fmt.Sprintf("%s/s · %.0f%%", a.fmtSize(int64(float64(tk.Done)/secs)), float64(tk.Done)/float64(tk.Size)*100)
 }
 
 func searchPlaceholder(side string) string {
