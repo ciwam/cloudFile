@@ -65,9 +65,43 @@ type Queue struct {
 	batchDone  map[int]func(failed int)
 	batchSeen  map[int]int
 	doneChans  map[int][]chan Task // 等待单个任务终态的订阅者（Done）
+
+	upSlots   chan struct{} // 上传并发许可（SetConcurrency 分配）
+	downSlots chan struct{} // 下载并发许可
 }
 
 func NewQueue() *Queue { return &Queue{} }
+
+// SetConcurrency 设置上传/下载并发上限（配置项接线；0 或负数用默认 3）。
+// 123 盘并发 PUT 过高会触发服务端错误，必须限流。
+func (q *Queue) SetConcurrency(up, down int) {
+	if up <= 0 {
+		up = 3
+	}
+	if down <= 0 {
+		down = 3
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.upSlots = make(chan struct{}, up)
+	q.downSlots = make(chan struct{}, down)
+}
+
+// acquire 拿一个并发许可（须在任务 goroutine 内阻塞等待）。
+func (q *Queue) acquire(kind string) chan struct{} {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if kind == "upload" {
+		if q.upSlots == nil {
+			q.upSlots = make(chan struct{}, 3)
+		}
+		return q.upSlots
+	}
+	if q.downSlots == nil {
+		q.downSlots = make(chan struct{}, 3)
+	}
+	return q.downSlots
+}
 
 func (q *Queue) SetFS(fs vfs.FS) { q.fs = fs }
 
@@ -200,7 +234,10 @@ func (q *Queue) EnqueueUploadBatch(local, remote string, size int64, conflict vf
 	logf("[队列] 入队上传 #%d %s → %s size=%d batch=%d 删本地=%v", t.ID, local, remote, size, batch, deleteAfter)
 
 	go func() {
+		slots := q.acquire("upload")
+		slots <- struct{}{} // 拿许可：超出并发的任务在此排队
 		q.runUpload(t, conflict)
+		<-slots
 		if batch > 0 {
 			q.checkBatch(batch)
 		}
@@ -307,7 +344,12 @@ func (q *Queue) EnqueueDownload(remote, local string, size int64) *Task {
 	q.mu.Unlock()
 	logf("[队列] 入队下载 #%d %s → %s size=%d", t.ID, remote, local, size)
 
-	go q.runDownload(t)
+	go func() {
+		slots := q.acquire("download")
+		slots <- struct{}{}
+		q.runDownload(t)
+		<-slots
+	}()
 	q.notify()
 	return t
 }

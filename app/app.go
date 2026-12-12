@@ -155,6 +155,7 @@ func Run(fs vfs.FS, store *cache.Store, cloudName string) error {
 	}
 	a.wireTransferCallbacks()
 	a.wireMCP(cfg)
+	a.tq.SetConcurrency(cfg.UploadConcurrency, cfg.DownloadConcurrency)
 	temp.Cleanup(cfg.TempFileDays) // 启动时清崩溃残留与过期临时文件
 	defer temp.CleanupAll()        // 退出清空
 	mygo.App.WhenReady(func() {
