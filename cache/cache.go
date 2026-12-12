@@ -14,7 +14,7 @@ import (
 )
 
 // schemaVersion 缓存表结构版本；不符则整库重建。
-const schemaVersion = 1
+const schemaVersion = 2
 
 // Store 本地缓存。
 type Store struct {
@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS entries (
 	indexed_at INTEGER NOT NULL  -- 索引时间
 );
 CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(parent);
+CREATE TABLE IF NOT EXISTS tombstones (
+	path TEXT NOT NULL PRIMARY KEY,  -- 被删除的 vpath
+	deleted_at INTEGER NOT NULL      -- unix seconds
+);
 INSERT INTO schema_meta (version) VALUES (?);`, schemaVersion)
 	return err
 }
@@ -120,9 +124,26 @@ func (s *Store) Delete(ctx context.Context, path string) error {
 	if path == "." {
 		prefix = "/%"
 	}
+	// 墓碑：123 盘 LIST 最终一致性会让已删条目在 PROPFIND 结果里残留数分钟，
+	// 记录删除以防 verify 把残留当作"新增"重新写回缓存（列表闪烁的根源）。
+	if path != "." {
+		_, _ = s.db.ExecContext(ctx,
+			`INSERT INTO tombstones (path, deleted_at) VALUES (?, ?)
+			 ON CONFLICT(path) DO UPDATE SET deleted_at=excluded.deleted_at`,
+			path, time.Now().Unix())
+	}
 	_, err := s.db.ExecContext(ctx,
 		`DELETE FROM entries WHERE path = ? OR path LIKE ?`, path, prefix)
 	return err
+}
+
+// Tombstoned 报告 path 是否在近期（maxAge 内）被删除过。
+func (s *Store) Tombstoned(ctx context.Context, path string, maxAge time.Duration) bool {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM tombstones WHERE path = ? AND deleted_at > ?`,
+		path, time.Now().Add(-maxAge).Unix()).Scan(&n)
+	return err == nil && n > 0
 }
 
 // Rename 重命名：目录时级联更新所有后代路径（parent_id 树下只改受影响行的 path 与 parent）。

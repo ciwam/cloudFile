@@ -59,12 +59,12 @@ type App struct {
 	cloud *pane // 右栏：云端存储
 
 	// 对话框状态
-	newDir     bool // 新建文件夹（云端栏）
-	newDirName string
-	renameMode bool // 云端重命名
+	newDir     bool   // 新建文件夹（云端栏）
+	newDirName string // 新建文件夹名称输入草稿
+	renameMode bool   // 云端重命名
 	renameName string
 
-	showInfo  bool      // 文件详细信息对话框
+	showInfo  bool // 文件详细信息对话框
 	infoEntry *vfs.Info
 
 	confirmDeleteAfter bool
@@ -78,13 +78,32 @@ type App struct {
 	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
 
 	// MCP 服务端（扩展 → AI）
-	mcpSrv      *mcp.Server
-	showMCPSet  bool   // 设置对话框开关
-	mcpPortText string // 端口输入框草稿
+	mcpSrv       *mcp.Server
+	showMCPSet   bool   // 设置对话框开关
+	mcpPortText  string // 端口输入框草稿
 	startDirText string // 本地启动目录输入框草稿
+
+	// 123 盘 LIST 最终一致性：刚删除的条目会瞬时残留在结果里、刚创建的可能
+	// 短暂缺失（实测抖动窗口可达数秒，且各次 PROPFIND 结果不一致）。
+	// verifyDirAsync 用"首见时间 + 宽限"确认：条目首次出现/缺失后经过
+	// verifyConfirmDelay 仍维持原状态，才写入/删除缓存并更新视图。
+	verifySeen    map[string]map[string]int       // dir -> path -> 连续出现次数
+	verifyMissing map[string]map[string]int       // dir -> path -> 连续缺失次数
+	verifyAt      map[string]map[string]time.Time // dir -> path -> 状态首见时间
 
 	mu sync.Mutex
 }
+
+// 云端列表抖动窗口：状态持续超过该时长才视为真实变化。删除方向短一些——
+// 已删文件的残留早清掉早好（期间重进目录会看到不存在的文件）；新增方向
+// 长一些——写入幽灵条目后还要再等它被确认删除，闪烁更久。
+const (
+	verifyAddDelay    = 4 * time.Second
+	verifyDeleteDelay = 1500 * time.Millisecond
+	// tombstoneTTL 墓碑有效期：PROPFIND 残留窗口实测达分钟级，取 1 小时。
+	// 同名文件重新上传时由 Put 直接覆盖（Put 不查墓碑），不受影响。
+	tombstoneTTL = time.Hour
+)
 
 func New(fs vfs.FS, store *cache.Store) *App {
 	a := &App{fs: fs, store: store, tq: transfer.NewQueue()}
@@ -386,10 +405,13 @@ func (a *App) loadPane(p *pane, dir string) ([]vfs.Info, error) {
 	}
 	entries, ok, err := a.store.List(context.Background(), dir)
 	if err != nil || !ok {
-		// 无缓存：直接从云端拉单层
+		// 无缓存：直接从云端拉单层（过滤近期删除过的残留条目，同 verify）
 		cloud, cerr := a.fs.List(context.Background(), dir)
 		if cerr == nil {
 			for _, e := range cloud {
+				if a.store.Tombstoned(context.Background(), e.Path, tombstoneTTL) {
+					continue
+				}
 				_ = a.store.Put(context.Background(), e)
 			}
 		}
@@ -440,29 +462,115 @@ func sortEntries(entries []vfs.Info) {
 }
 
 // verifyDirAsync 后台单层校验云端目录与缓存是否一致。
+// 123 盘 LIST 有最终一致性（实测同一目录相邻两次 PROPFIND 结果可能不同，
+// 抖动窗口达数秒），单次结果不可直接采信：条目新出现/新缺失后经过
+// verifyConfirmDelay 仍维持原状态才写缓存/删除并更新视图，期间静默。
 func (a *App) verifyDirAsync(dir string) {
 	go func() {
 		cloud, err := a.fs.List(context.Background(), dir)
 		if err != nil {
 			return // 校验失败静默降级，继续用缓存
 		}
+		now := time.Now()
+		cloudSet := map[string]vfs.Info{}
+		for _, e := range cloud {
+			cloudSet[e.Path] = e
+		}
+
+		a.mu.Lock()
+		if a.verifySeen == nil {
+			a.verifySeen = map[string]map[string]int{}
+		}
+		if a.verifyMissing == nil {
+			a.verifyMissing = map[string]map[string]int{}
+		}
+		if a.verifyAt == nil {
+			a.verifyAt = map[string]map[string]time.Time{}
+		}
+		for _, m := range []map[string]map[string]int{a.verifySeen, a.verifyMissing} {
+			if m[dir] == nil {
+				m[dir] = map[string]int{}
+			}
+		}
+		if a.verifyAt[dir] == nil {
+			a.verifyAt[dir] = map[string]time.Time{}
+		}
+		seen, missing, at := a.verifySeen[dir], a.verifyMissing[dir], a.verifyAt[dir]
+		// 记录本轮每个 path 的状态与首见时间；状态翻转的路径重置计时
+		state := func(path string, inCloud bool) {
+			cur := 0
+			if inCloud {
+				cur = 1
+			}
+			prev := seen[path]
+			if prev != cur {
+				at[path] = now // 状态翻转：重新计时
+			}
+			if _, ok := at[path]; !ok {
+				at[path] = now // 首次见到
+			}
+			seen[path] = cur
+			if inCloud {
+				delete(missing, path)
+			}
+		}
+		for path := range seen {
+			if _, ok := cloudSet[path]; !ok {
+				state(path, false)
+			}
+		}
+		for path := range cloudSet {
+			state(path, true)
+		}
+		// 经过宽限期状态仍稳定（连续同一状态）的才生效。
+		// 近期在本应用删除过的条目（墓碑）即使云端 LIST 仍残留也不写入——
+		// 123 盘删除后的 PROPFIND 残留窗口达分钟级，宽限挡不住。
+		var stable []vfs.Info
+		var gone []string
+		for path, e := range cloudSet {
+			if seen[path] != 1 || now.Sub(at[path]) < verifyAddDelay {
+				continue
+			}
+			if a.store.Tombstoned(context.Background(), path, tombstoneTTL) {
+				continue
+			}
+			stable = append(stable, e)
+		}
+		cachedList, _, _ := a.store.List(context.Background(), dir)
+		for _, cur := range cachedList {
+			if _, ok := cloudSet[cur.Path]; !ok {
+				if missing[cur.Path] == 0 {
+					missing[cur.Path] = 1
+					at[cur.Path] = now
+				}
+				if now.Sub(at[cur.Path]) >= verifyDeleteDelay {
+					gone = append(gone, cur.Path)
+				}
+			}
+		}
+		a.mu.Unlock()
+
 		a.win.Update(func() {
 			if a.cloud.cwd != dir {
 				return
 			}
-			// 合并：以云端为准更新缓存与视图
-			seen := map[string]bool{}
-			for _, e := range cloud {
-				seen[e.Path] = true
-				_ = a.store.Put(context.Background(), e)
-			}
-			entries, _, _ := a.store.List(context.Background(), dir)
-			for _, cur := range entries {
-				if !seen[cur.Path] {
-					_ = a.store.Delete(context.Background(), cur.Path)
+			// 缓存为空（首次列目录）时直接信任云端，否则永远等不到确认
+			cached, ok, _ := a.store.List(context.Background(), dir)
+			if ok && len(cached) == 0 && len(cloud) > 0 {
+				for _, e := range cloud {
+					if a.store.Tombstoned(context.Background(), e.Path, tombstoneTTL) {
+						continue
+					}
+					_ = a.store.Put(context.Background(), e)
 				}
 			}
-			entries, _, _ = a.store.List(context.Background(), dir)
+			for _, e := range stable {
+				_ = a.store.Put(context.Background(), e)
+			}
+			for _, path := range gone {
+				_ = a.store.Delete(context.Background(), path)
+			}
+			entries, _, _ := a.store.List(context.Background(), dir)
 			if sameEntries(entries, a.cloud.entries) {
 				return
 			}
@@ -494,6 +602,14 @@ func (a *App) navigatePane(p *pane, dir string) {
 	p.selected, p.selPath = -1, ""
 	p.chosen.Clear()
 	p.tableState = nil // 新目录：重建表状态，滚动回顶部
+	// 同步读缓存：命中则本帧直接换数据，无任何中间帧（SQLite 单查询 <1ms），
+	// 这是消除"返回上级闪一下"的关键——异步 refreshPane 再快也要跨 goroutine
+	// 调度，必然有 1-2 帧渲染旧目录内容。未命中（真网络拉取）才走异步。
+	if p.side == "cloud" {
+		if entries, ok, _ := a.store.List(context.Background(), dir); ok {
+			p.entries = entries
+		}
+	}
 	a.refreshPane(p)
 	if p.side == "cloud" {
 		a.verifyDirAsync(dir)
@@ -1049,12 +1165,12 @@ func (a *App) transferPanel(c *ui.Context) {
 	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
 		// 标题栏：进度/记录 Tab + 状态 + 关闭
 		ui.Row(c).Padding(8, 14).Gap(10).Children(func() {
-			if (a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
-				a.transTab != 0 && ui.Button(c.Key("tab-progress"), "进度").Clicked()) {
+			if a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
+				a.transTab != 0 && ui.Button(c.Key("tab-progress"), "进度").Clicked() {
 				a.transTab = 0
 			}
-			if (a.transTab == 1 && ui.PrimaryButton(c.Key("tab-history"), "记录").Clicked() ||
-				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked()) {
+			if a.transTab == 1 && ui.PrimaryButton(c.Key("tab-history"), "记录").Clicked() ||
+				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked() {
 				a.transTab = 1
 			}
 			if a.transTab == 0 {
@@ -1195,12 +1311,12 @@ func (a *App) historyPanel(c *ui.Context) {
 
 	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
 		ui.Row(c).Padding(8, 14).Gap(10).Children(func() {
-			if (a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
-				a.transTab != 0 && ui.Button(c.Key("tab-progress"), "进度").Clicked()) {
+			if a.transTab == 0 && ui.PrimaryButton(c.Key("tab-progress"), "进度").Clicked() ||
+				a.transTab != 0 && ui.Button(c.Key("tab-progress"), "进度").Clicked() {
 				a.transTab = 0
 			}
-			if (a.transTab == 1 && ui.PrimaryButton(c.Key("tab-history"), "记录").Clicked() ||
-				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked()) {
+			if a.transTab == 1 && ui.PrimaryButton(c.Key("tab-history"), "记录").Clicked() ||
+				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked() {
 				a.transTab = 1
 			}
 			if a.transTab == 1 {
