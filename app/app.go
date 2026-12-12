@@ -461,6 +461,37 @@ func sortEntries(entries []vfs.Info) {
 	}
 }
 
+// forceRefreshCloud 手动刷新：强制以云端为准重建某目录的单层缓存。
+// 清掉该目录的缓存条目与墓碑（用户显式刷新即声明"以我看到的云端为准"），
+// 直接 PROPFIND 全量写入并更新视图，绕过确认宽限——网页端删除等应用
+// 感知不到的操作由此收敛。
+func (a *App) forceRefreshCloud(dir string) {
+	vdir := dir
+	if vdir == "." {
+		vdir = ""
+	}
+	go func() {
+		cloud, err := a.fs.List(context.Background(), dir)
+		if err != nil {
+			return // 拉取失败保留缓存，静默降级
+		}
+		a.win.Update(func() {
+			if a.cloud.cwd != dir {
+				return
+			}
+			_ = a.store.ClearDir(context.Background(), vdir)
+			for _, e := range cloud {
+				_ = a.store.Put(context.Background(), e)
+			}
+			entries, _, _ := a.store.List(context.Background(), dir)
+			a.cloud.entries = entries
+			a.cloud.selected, a.cloud.selPath = -1, ""
+			a.cloud.chosen.Clear()
+			a.cloud.tableState = nil
+		})
+	}()
+}
+
 // verifyDirAsync 后台单层校验云端目录与缓存是否一致。
 // 123 盘 LIST 有最终一致性（实测同一目录相邻两次 PROPFIND 结果可能不同，
 // 抖动窗口达数秒），单次结果不可直接采信：条目新出现/新缺失后经过
@@ -718,7 +749,9 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 			if ui.Button(c.Key(p.side+"-refresh"), "刷新").Clicked() {
 				a.refreshPane(p)
 				if p.side == "cloud" {
-					a.verifyDirAsync(p.cwd)
+					// 手动刷新强制以云端为准：清掉该目录缓存与墓碑后全量
+					// 重拉，绕过确认宽限与墓碑——用户显式要求最新数据
+					a.forceRefreshCloud(p.cwd)
 				}
 			}
 			if ui.Button(c.Key(p.side+"-up"), "上级").Disabled(p.cwd == ".").Clicked() {
@@ -1057,7 +1090,8 @@ func (a *App) blankMenuItems(m *ui.Menu, p *pane) {
 	if m.Item("刷新").Chosen() {
 		a.refreshPane(p)
 		if p.side == "cloud" {
-			a.verifyDirAsync(p.cwd)
+			// 同上：手动刷新强制以云端为准
+			a.forceRefreshCloud(p.cwd)
 		}
 	}
 }

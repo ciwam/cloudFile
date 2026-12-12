@@ -146,6 +146,19 @@ func (s *Store) Tombstoned(ctx context.Context, path string, maxAge time.Duratio
 	return err == nil && n > 0
 }
 
+// ClearDir 清空某目录（含其全部子树）的缓存条目与墓碑：手动刷新强制以
+// 云端为准时用，防止墓碑把云端真实存在的条目挡在外面。
+func (s *Store) ClearDir(ctx context.Context, dir string) error {
+	prefix := dir + "/%"
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM entries WHERE parent = ? OR path = ? OR path LIKE ?`, dir, dir, prefix); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM tombstones WHERE path = ? OR path LIKE ?`, dir, prefix)
+	return err
+}
+
 // Rename 重命名：目录时级联更新所有后代路径（parent_id 树下只改受影响行的 path 与 parent）。
 func (s *Store) Rename(ctx context.Context, oldPath, newPath string) error {
 	oldPrefix := oldPath + "/%"
