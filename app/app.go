@@ -18,6 +18,7 @@ import (
 	"github.com/wangs/cloudFile/app/icons"
 	"github.com/wangs/cloudFile/cache"
 	"github.com/wangs/cloudFile/config"
+	"github.com/wangs/cloudFile/filecache"
 	"github.com/wangs/cloudFile/mcp"
 	"github.com/wangs/cloudFile/temp"
 	"github.com/wangs/cloudFile/transfer"
@@ -90,10 +91,11 @@ type App struct {
 	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
 
 	// MCP 服务端（扩展 → AI）
-	mcpSrv       *mcp.Server
-	showMCPSet   bool   // 设置对话框开关
-	mcpPortText  string // 端口输入框草稿
-	startDirText string // 本地启动目录输入框草稿
+	mcpSrv        *mcp.Server
+	showMCPSet    bool   // 设置对话框开关
+	mcpPortText   string // 端口输入框草稿
+	startDirText  string // 本地启动目录输入框草稿
+	previewMBText string // 文本预览上限输入框草稿（MB）
 
 	// 123 盘 LIST 最终一致性：刚删除的条目会瞬时残留在结果里、刚创建的可能
 	// 短暂缺失（实测抖动窗口可达数秒，且各次 PROPFIND 结果不一致）。
@@ -349,6 +351,12 @@ func (a *App) saveMCPSettings() {
 	}
 	a.cfg.MCPPort = port
 	a.cfg.LocalStartDir = strings.TrimSpace(a.startDirText)
+	mb := 0
+	_, _ = fmt.Sscanf(strings.TrimSpace(a.previewMBText), "%d", &mb)
+	if mb <= 0 || mb > 200 {
+		mb = 5
+	}
+	a.cfg.TextPreviewMB = mb
 	if err := a.mcpSrv.SetEnabled(a.cfg.MCPEnabled, port); err != nil {
 		logf("MCP 应用设置失败: %v", err)
 	}
@@ -998,6 +1006,11 @@ func (a *App) toolbar(c *ui.Context) {
 		if ui.Button(c.Key("settings"), "设置").Clicked() {
 			a.mcpPortText = fmt.Sprintf("%d", a.cfg.MCPPort)
 			a.startDirText = a.cfg.LocalStartDir
+			mb := a.cfg.TextPreviewMB
+			if mb <= 0 {
+				mb = 5
+			}
+			a.previewMBText = fmt.Sprintf("%d", mb)
 			a.win.Update(func() { a.showMCPSet = true })
 		}
 		ui.Spacer(c)
@@ -1910,10 +1923,18 @@ func (a *App) downloadToPane(remotePaths []string) {
 
 // ---------- 文件操作 ----------
 
-// openRemoteFile 云端文件下载到临时目录后用系统默认应用打开。
+// openRemoteFile 云端文件用系统默认应用打开：内容缓存命中直接开，
+// 未命中经传输队列下载后入缓存（下次打开/预览零下载）。
 func (a *App) openRemoteFile(e vfs.Info) {
 	win := a.win
+	key := filecache.Key(e)
+	ext := filepath.Ext(e.Name)
 	go func() {
+		if filecache.Has(key, ext) {
+			filecache.Touch(key, ext)
+			a.openLocalPath(filecache.Path(key, ext))
+			return
+		}
 		local, err := temp.Prepare(e.Size)
 		if err != nil {
 			win.Update(func() { a.cloud.loadErr = "无法打开: " + err.Error() })
@@ -1940,7 +1961,12 @@ func (a *App) openRemoteFile(e vfs.Info) {
 			}
 		}
 		if ok {
-			a.openLocalPath(local)
+			// 入内容缓存（改名/复制），打开与预览共用；失败则直接开临时文件
+			path, ferr := filecache.Finalize(key, ext, local)
+			if ferr != nil {
+				path = local
+			}
+			a.openLocalPath(path)
 		} else {
 			os.Remove(local)
 			win.Update(func() { a.cloud.loadErr = "下载失败: " + e.Name })
@@ -2284,6 +2310,14 @@ func (a *App) dialogs(c *ui.Context) {
 					item.Children(func() { ui.Text(c, label[mode]) })
 				}
 			})
+		})
+		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Text(c, "文本预览大小上限 (MB)")
+				ui.Text(c, "空格预览文本/代码文件的最大体积，超过只提示不预览。").TextColor(t.TextMuted).Wrap()
+			})
+			ui.Spacer(c)
+			ui.TextInput(c, &a.previewMBText).Width(80)
 		})
 		ui.Text(c, "设置 — 扩展").Bold()
 		ui.Text(c, "AI").Bold().Padding(8, 0, 0, 0)

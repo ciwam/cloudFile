@@ -1,10 +1,11 @@
 package app
 
 // 空格预览（QuickLook 风格）：文件列表选中项按空格弹出预览，再按空格或
-// Esc 关闭。本地文件直接读，云端文件先经传输队列下到临时目录。支持常见
-// 图片与文本；其余类型显示文件信息卡片。
+// Esc 关闭。本地文件直接读，云端文件走内容缓存（filecache，命中零下载）。
+// 只预览图片与文本/代码；其余类型显示信息卡片，不下载。
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,13 +15,21 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/wangs/cloudFile/app/icons"
+	"github.com/wangs/cloudFile/cache"
+	"github.com/wangs/cloudFile/filecache"
 	"github.com/wangs/cloudFile/temp"
 	"github.com/wangs/cloudFile/transfer"
 	"github.com/wangs/cloudFile/vfs"
 )
 
-// 预览文本的大小上限：超过只读前面一段，显示"已截断"。
-const previewTextLimit = 2 << 20
+// previewTextLimitBytes 文本预览的大小上限（设置可配，config.TextPreviewMB）。
+func (a *App) previewTextLimitBytes() int64 {
+	mb := a.cfg.TextPreviewMB
+	if mb <= 0 {
+		mb = 5
+	}
+	return int64(mb) << 20
+}
 
 // 预览下载的大小上限：云端超过它不预览，提示用系统打开。
 const previewDownloadLimit = 200 << 20
@@ -48,21 +57,47 @@ type previewState struct {
 	img     *ui.Bitmap
 	text    string
 	trunc   bool // 文本超上限被截断
+
+	// Markdown 用渲染视图；纯文本用等长文字
+	isMarkdown bool
+
+	// 文件夹详情
+	dirInfo *previewDirInfo
 }
 
-// previewClassification 按扩展名决定预览种类。
-func previewClassification(name string) previewKind {
-	switch strings.ToLower(filepath.Ext(name)) {
+// previewDirInfo 文件夹预览的统计：直含子项数与总大小（本地文件夹递归，
+// 云端文件夹查缓存索引树）。
+type previewDirInfo struct {
+	dirs    int
+	files   int
+	size    int64
+	counted bool // 总大小是否统计完整（云端目录树不在缓存时为 false）
+}
+
+// previewClassification 按扩展名决定预览种类。白名单之外的类型（视频、
+// 音频、PDF、Office、压缩包等）一律不支持预览。
+func previewClassification(name string) (previewKind, bool) {
+	ext := strings.ToLower(filepath.Ext(name))
+	switch ext {
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp":
-		return previewImage
-	case ".txt", ".md", ".go", ".json", ".xml", ".yml", ".yaml", ".sh",
+		return previewImage, false
+	case ".md", ".markdown":
+		return previewText, true
+	}
+	switch ext {
+	case ".txt", ".go", ".json", ".xml", ".yml", ".yaml", ".sh",
 		".py", ".js", ".ts", ".html", ".css", ".log", ".csv", ".sql",
 		".toml", ".ini", ".conf", ".c", ".h", ".cpp", ".rs", ".java",
-		".swift", ".kt", ".rb", ".php", ".bat", ".ps1", ".makefile", ".gitignore":
-		return previewText
-	default:
-		return previewUnknown
+		".swift", ".kt", ".rb", ".php", ".bat", ".ps1":
+		return previewText, false
 	}
+	// 无后缀的常见配置/脚本文件名
+	base := strings.ToLower(filepath.Base(name))
+	switch base {
+	case "makefile", "gitignore", "dockerfile", "license", "readme":
+		return previewText, base == "readme"
+	}
+	return previewUnknown, false
 }
 
 // previewTarget 当前要预览的条目：优先多选中的最后一项（右键/操作习惯），
@@ -98,23 +133,46 @@ func (a *App) togglePreview() {
 		return
 	}
 	p, e, ok := a.previewTarget()
-	if !ok || e.IsDir {
+	if !ok {
 		return
 	}
+	kind, isMD := previewClassification(e.Name)
 	a.preview = previewState{
-		open: true,
-		side: p.side,
-		path: e.Path,
-		name: e.Name,
-		kind: previewClassification(e.Name),
+		open:       true,
+		side:       p.side,
+		path:       e.Path,
+		name:       e.Name,
+		kind:       kind,
+		isMarkdown: isMD,
 	}
-	if e.Size > previewDownloadLimit {
+	if e.IsDir {
+		// 文件夹：显示详情卡片（子项统计），后台统计不阻塞
+		a.preview.kind = previewUnknown
+		a.previewLoadingDir(e)
+		a.win.Invalidate()
+		return
+	}
+	limit := a.previewTextLimitBytes()
+	switch {
+	case kind == previewUnknown:
+		// 信息卡片，不下载
+	case kind == previewText && e.Size > limit:
+		// 文本超预览上限：不下载，提示
+		a.preview.err = fmt.Sprintf("文件 %s，超过预览上限 %d MB", a.fmtSize(e.Size), limit>>20)
+	case e.Size > previewDownloadLimit:
 		a.preview.kind = previewUnknown
 		a.preview.err = fmt.Sprintf("文件过大（%s），不支持预览", a.fmtSize(e.Size))
-	} else if p.side == "cloud" {
-		a.preview.loading = true
-		a.previewAsyncDownload(e)
-	} else {
+	case p.side == "cloud":
+		// 缓存命中直接读，否则经传输队列下载入缓存
+		key := filecache.Key(e)
+		if filecache.Has(key, filepath.Ext(e.Name)) {
+			filecache.Touch(key, filepath.Ext(e.Name))
+			a.previewLoadLocal(filecache.Path(key, filepath.Ext(e.Name)))
+		} else {
+			a.preview.loading = true
+			a.previewAsyncDownload(e, key)
+		}
+	default:
 		a.previewLoadLocal(localPath(e.Path))
 	}
 	a.win.Invalidate()
@@ -131,11 +189,149 @@ func (a *App) closePreview() {
 	a.previewClosedAt = time.Now()
 }
 
+// previewLoadingDir 统计文件夹详情：本地递归目录；云端查缓存索引树。
+func (a *App) previewLoadingDir(e vfs.Info) {
+	seq := a.previewSeq
+	side := a.preview.side
+	win := a.win
+	go func() {
+		var info previewDirInfo
+		if side == "local" {
+			info = statLocalDir(localPath(e.Path))
+		} else {
+			info = statCloudDir(a.store, e.Path)
+		}
+		win.Update(func() {
+			if seq != a.previewSeq || !a.preview.open {
+				return
+			}
+			a.preview.dirInfo = &info
+			win.Invalidate()
+		})
+	}()
+}
+
+// statLocalDir 递归统计本地目录：子目录数、文件数、总大小。
+func statLocalDir(root string) previewDirInfo {
+	var info previewDirInfo
+	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || path == root {
+			return nil
+		}
+		if d.IsDir() {
+			info.dirs++
+			return nil
+		}
+		info.files++
+		if fi, err := d.Info(); err == nil {
+			info.size += fi.Size()
+		}
+		return nil
+	})
+	info.counted = true
+	return info
+}
+
+// statCloudDir 从缓存索引统计云端目录树：目录不在缓存时计数不完整。
+func statCloudDir(st *cache.Store, dir string) previewDirInfo {
+	var info previewDirInfo
+	entries, ok, err := st.List(context.Background(), dir)
+	if err != nil || !ok {
+		return info // 目录不在缓存：全部为 0
+	}
+	for _, e := range entries {
+		if e.IsDir {
+			info.dirs++
+			sub := statCloudDir(st, e.Path)
+			info.dirs += sub.dirs
+			info.files += sub.files
+			info.size += sub.size
+			info.counted = info.counted && sub.counted
+		} else {
+			info.files++
+			info.size += e.Size
+		}
+	}
+	info.counted = true
+	return info
+}
+
+// previewStep 预览打开时按上下键：切换预览同目录的上/下一个条目
+// （QuickLook 习惯）。纯键盘，不改表格选中。
+func (a *App) previewStep(delta int) {
+	p, _, ok := a.previewTarget()
+	if !ok || len(p.entries) == 0 {
+		return
+	}
+	cur := p.selected
+	if cur < 0 {
+		cur = 0
+	}
+	next := cur + delta
+	if next < 0 || next >= len(p.entries) {
+		return
+	}
+	p.selected = next
+	p.selPath = p.entries[next].Path
+	a.lastPane = p.side
+	// 同步表格的视觉选中：Table 有 Selection（多选集合）时行高亮只看它
+	// （chosen() 优先查 Selection，Selected 只是键盘光标），所以要把
+	// chosen 清空并设成目标行的 key；Choose 让列表按行号跟随并滚到可见
+	if p.tableState != nil {
+		p.chosen.Clear()
+		p.chosen.Add(p.entries[next].Path)
+		p.tableState.Choose(next)
+		p.tableState.ScrollIntoView(next)
+	}
+	e := p.entries[next]
+
+	// 原地换预览内容（保持 open，重置加载态）
+	a.previewSeq++
+	kind, isMD := previewClassification(e.Name)
+	a.preview.side = p.side
+	a.preview.path = e.Path
+	a.preview.name = e.Name
+	a.preview.kind = kind
+	a.preview.isMarkdown = isMD
+	a.preview.img = nil
+	a.preview.text = ""
+	a.preview.trunc = false
+	a.preview.err = ""
+	a.preview.dirInfo = nil
+	if e.IsDir {
+		a.preview.kind = previewUnknown
+		a.previewLoadingDir(e)
+	} else {
+		limit := a.previewTextLimitBytes()
+		switch {
+		case kind == previewUnknown:
+		case kind == previewText && e.Size > limit:
+			a.preview.err = fmt.Sprintf("文件 %s，超过预览上限 %d MB", a.fmtSize(e.Size), limit>>20)
+		case e.Size > previewDownloadLimit:
+			a.preview.kind = previewUnknown
+			a.preview.err = fmt.Sprintf("文件过大（%s），不支持预览", a.fmtSize(e.Size))
+		case p.side == "cloud":
+			key := filecache.Key(e)
+			if filecache.Has(key, filepath.Ext(e.Name)) {
+				filecache.Touch(key, filepath.Ext(e.Name))
+				a.previewLoadLocal(filecache.Path(key, filepath.Ext(e.Name)))
+			} else {
+				a.preview.loading = true
+				a.previewAsyncDownload(e, key)
+			}
+		default:
+			a.previewLoadLocal(localPath(e.Path))
+		}
+	}
+	a.win.Invalidate()
+}
+
 // previewLoadLocal 读本地文件填充预览。读文件与解码在后台 goroutine，
 // 结果经 win.Update 回主线程（避免大文件卡 UI）。
 func (a *App) previewLoadLocal(path string) {
 	seq := a.previewSeq
 	kind := a.preview.kind
+	limit := a.previewTextLimitBytes()
 	win := a.win
 	go func() {
 		switch kind {
@@ -176,8 +372,8 @@ func (a *App) previewLoadLocal(path string) {
 			if err != nil {
 				rerr = "读取失败: " + err.Error()
 			} else {
-				if len(data) > previewTextLimit {
-					data = data[:previewTextLimit]
+				if int64(len(data)) > limit {
+					data = data[:limit]
 					trunc = true
 				}
 				text = string(data)
@@ -199,11 +395,12 @@ func (a *App) previewLoadLocal(path string) {
 	}()
 }
 
-// previewAsyncDownload 云端文件：经传输队列下到临时目录，完成后按本地
+// previewAsyncDownload 云端文件：经传输队列下到临时目录，入内容缓存后
 // 读。复用打开云端文件的下载路径（限流、重试、进度一致）。
-func (a *App) previewAsyncDownload(e vfs.Info) {
+func (a *App) previewAsyncDownload(e vfs.Info, key string) {
 	win := a.win
 	seq := a.previewSeq
+	ext := filepath.Ext(e.Name)
 	go func() {
 		local, err := temp.Prepare(e.Size)
 		if err != nil {
@@ -245,12 +442,17 @@ func (a *App) previewAsyncDownload(e vfs.Info) {
 			})
 			return
 		}
+		// 入内容缓存（改名/复制），后续预览与打开命中
+		cached, ferr := filecache.Finalize(key, ext, local)
+		if ferr != nil {
+			cached = local // 入缓存失败不阻塞本次预览
+		}
 		win.Update(func() {
 			if seq != a.previewSeq || !a.preview.open {
 				return // 预览已切走：丢弃
 			}
 			a.preview.loading = false
-			a.previewLoadLocal(local)
+			a.previewLoadLocal(cached)
 			win.Invalidate()
 		})
 	}()
@@ -265,6 +467,13 @@ func (a *App) previewView(c *ui.Context) {
 		// 对话框外的按键屏蔽了），"再按空格关闭"只能在 Modal 内检查
 		if c.Shortcut(0, ui.KeySpace) {
 			a.closePreview()
+		}
+		// 上下键切换预览同目录的上/下一个条目
+		if c.Shortcut(0, ui.KeyUp) {
+			a.previewStep(-1)
+		}
+		if c.Shortcut(0, ui.KeyDown) {
+			a.previewStep(1)
 		}
 		// 卡片约为窗口的 70%，封顶 960×640
 		w, h := c.Size()
@@ -286,14 +495,35 @@ func (a *App) previewView(c *ui.Context) {
 				case pv.err != "":
 					ui.Icon(c, icons.X).Size(28, 28).TextColor(t.Danger)
 					ui.Text(c, pv.err).TextColor(t.TextMuted)
+				case pv.dirInfo != nil:
+					// 文件夹详情卡片
+					di := pv.dirInfo
+					ui.Icon(c, icons.Folder).Size(48, 48).TextColor(t.Accent)
+					ui.Column(c).Gap(4).Padding(8, 0).Children(func() {
+						a.infoRow(c, "包含子文件夹", fmt.Sprintf("%d 个", di.dirs))
+						a.infoRow(c, "包含文件", fmt.Sprintf("%d 个", di.files))
+						a.infoRow(c, "总大小", a.fmtSize(di.size))
+						if !di.counted {
+							a.infoRow(c, "说明", "部分子目录不在缓存，大小可能不完整")
+						}
+					})
 				case pv.kind == previewImage && pv.img != nil:
 					ui.Image(c, pv.img).Grow(1).Fill()
+				case pv.kind == previewText && pv.isMarkdown && pv.text != "":
+					ui.Scroll(c).Grow(1).Fill().Children(func() {
+						renderMarkdown(c, pv.text)
+					})
+					if pv.trunc {
+						ui.Textf(c, "文件过大，仅显示前 %d MB", a.cfg.TextPreviewMB).
+							FontSize(11).TextColor(t.TextMuted)
+					}
 				case pv.kind == previewText && pv.text != "":
 					ui.Scroll(c).Grow(1).Fill().Children(func() {
 						ui.Text(c, pv.text).Font("Menlo").FontSize(12).Wrap()
 					})
 					if pv.trunc {
-						ui.Text(c, "文件过大，仅显示前 2 MB").FontSize(11).TextColor(t.TextMuted)
+						ui.Textf(c, "文件过大，仅显示前 %d MB", a.cfg.TextPreviewMB).
+							FontSize(11).TextColor(t.TextMuted)
 					}
 				default:
 					// 不支持的类型：图标 + 基本信息
@@ -303,7 +533,7 @@ func (a *App) previewView(c *ui.Context) {
 			})
 
 			// 底部提示
-			ui.Text(c, "空格或 Esc 关闭").FontSize(11).TextColor(t.TextMuted)
+			ui.Text(c, "空格或 Esc 关闭 · ↑↓ 切换").FontSize(11).TextColor(t.TextMuted)
 		})
 	})
 }

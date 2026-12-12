@@ -17,6 +17,8 @@ type Config struct {
 	DownloadConcurrency int `json:"download_concurrency"`
 	// 临时下载目录保留天数
 	TempFileDays int `json:"temp_file_days"`
+	// 空格预览的文本大小上限（MB）
+	TextPreviewMB int `json:"text_preview_mb"`
 	// 上传后删本地副本（默认关）
 	DeleteAfterUpload bool `json:"delete_after_upload"`
 	// 上传确认框
@@ -41,6 +43,7 @@ func Default() *Config {
 		UploadConcurrency:   3,
 		DownloadConcurrency: 3,
 		TempFileDays:        7,
+		TextPreviewMB:       5,
 		DeleteAfterUpload:   false,
 		ConfirmDelete:       true,
 		VerifyMode:          "three",
