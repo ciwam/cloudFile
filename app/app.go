@@ -937,7 +937,14 @@ func (a *App) view(c *ui.Context) {
 func (a *App) toolbar(c *ui.Context) {
 	ui.Toolbar(c, func() {
 		if ui.Button(c.Key("trans-toggle"), "传输").Clicked() {
-			a.showTrans = !a.showTrans
+			// "传输"指向传输自己的 Tab：面板当前停在别的 Tab（如索引）时，
+			// 先切回进度页再显示，否则点"传输"弹出的还是索引界面
+			if a.showTrans && a.transTab != 2 {
+				a.showTrans = false
+			} else {
+				a.transTab = 0
+				a.showTrans = true
+			}
 		}
 		if ui.Button(c.Key("index-toggle"), "索引").Clicked() {
 			if a.showTrans && a.transTab == 2 {
@@ -1437,10 +1444,6 @@ func (a *App) transferPanel(c *ui.Context) {
 				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked() {
 				a.transTab = 1
 			}
-			if a.transTab == 2 && ui.PrimaryButton(c.Key("tab-index"), "索引").Clicked() ||
-				a.transTab != 2 && ui.Button(c.Key("tab-index"), "索引").Clicked() {
-				a.transTab = 2
-			}
 			if a.transTab == 0 {
 				if active > 0 {
 					ui.Spinner(c)
@@ -1586,10 +1589,6 @@ func (a *App) historyPanel(c *ui.Context) {
 			if a.transTab == 1 && ui.PrimaryButton(c.Key("tab-history"), "记录").Clicked() ||
 				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked() {
 				a.transTab = 1
-			}
-			if a.transTab == 2 && ui.PrimaryButton(c.Key("tab-index"), "索引").Clicked() ||
-				a.transTab != 2 && ui.Button(c.Key("tab-index"), "索引").Clicked() {
-				a.transTab = 2
 			}
 			if a.transTab == 1 {
 				ui.Textf(c, "%d 条", len(sorted)).TextColor(t.TextMuted)
