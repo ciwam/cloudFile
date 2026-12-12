@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -48,6 +49,13 @@ type pane struct {
 	// （表现为触控板滑动无效、画面回弹）。导航到新目录时置 nil 重建。
 	tableState *ui.ListState
 
+	// selectOnLoad 目录加载完成后要选中的条目路径（左右键导航的选中
+	// 恢复）：空串选第一项，"-"不选。排序后在 paneFiles 里应用。
+	selectOnLoad string
+
+	// lastMouseY/lastMouseX 键盘导航态检测鼠标移动用（表格内相对坐标）。
+	lastMouseX, lastMouseY float32
+
 	// chosen 是多选集合（键为条目 vpath）：mygo 的 Selection 支持
 	// Cmd/Ctrl 点击切换、Shift 范围选择，框架内建。
 	chosen ui.Selection[string]
@@ -86,6 +94,10 @@ type App struct {
 	showTrans bool
 
 	lastPane string // 最近被操作的栏（"local"/"cloud"）：空格预览的目标
+
+	// kbNav 键盘导航态：空格预览/左右/上下切换期间隐藏表格行悬浮灰底，
+	// 避免悬浮行与蓝色选中行混淆。鼠标在表上移动即退出。
+	kbNav bool
 
 	panelKind    int             // 底部面板：0=进度 1=记录 2=索引
 	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
@@ -416,7 +428,11 @@ func (p *pane) snapshotCwd() string {
 
 // refreshPane 后台重新加载某一栏（云端优先缓存）。
 func (a *App) refreshPane(p *pane) {
-	a.win.Update(func() { p.loading = true; p.loadErr = "" })
+	// loading 必须同步置位：调用点都在主线程（含左右键导航的同一帧），
+	// 若走 win.Update 异步投递，本帧 paneFiles 构建时 loading 还是 false、
+	// entries 还是旧目录，selectOnLoad 会在旧目录上被误消费
+	p.loading = true
+	p.loadErr = ""
 	cwd := p.snapshotCwd()
 	go func() {
 		entries, err := a.loadPane(p, cwd)
@@ -970,8 +986,78 @@ func (a *App) view(c *ui.Context) {
 	if c.Shortcut(0, ui.KeySpace) {
 		a.togglePreview()
 	}
+	// 左右键导航：左回上级目录，右进选中的文件夹（作用于最近操作的栏，
+	// 与空格预览同源）。焦点元素吃掉的键不会到这里。
+	if c.Shortcut(0, ui.KeyLeft) {
+		a.stepDir(-1)
+	}
+	if c.Shortcut(0, ui.KeyRight) {
+		a.stepDir(1)
+	}
 	a.dialogs(c)
 	a.previewView(c)
+}
+
+// enterKbNav 进入键盘导航态：隐藏表格行悬浮灰底（悬浮色会盖住蓝色选
+// 中色）。基准坐标置 NaN——指针操作后多半就停在表上，位置是现成的，
+// 不能当成"鼠标动了"而立刻退出；之后真的移动才退出。
+func (a *App) enterKbNav() {
+	a.kbNav = true
+	a.local.lastMouseX, a.local.lastMouseY = float32(math.NaN()), float32(math.NaN())
+	a.cloud.lastMouseX, a.cloud.lastMouseY = float32(math.NaN()), float32(math.NaN())
+}
+
+// stepDir 左右键目录导航：-1 回上级（已在根则不动），+1 进入最近操作
+// 栏当前选中的文件夹（文件不响应）。导航后恢复选中：进入下级默认选
+// 第一个条目，回到上级选中刚才所在的那个子目录。
+func (a *App) stepDir(dir int) {
+	a.enterKbNav()
+	p := a.local
+	if a.lastPane == "cloud" {
+		p = a.cloud
+	}
+	if dir < 0 {
+		if p.cwd != "." {
+			p.selectOnLoad = p.cwd // 回上级后选中刚才所在的子目录
+			a.navigatePane(p, parentDir(p.cwd))
+		}
+		return
+	}
+	if p.selected >= 0 && p.selected < len(p.entries) {
+		if e := p.entries[p.selected]; e.IsDir {
+			p.selectOnLoad = "-" // 进入下级后默认选第一个条目
+			a.navigatePane(p, e.Path)
+		}
+	}
+}
+
+// applySelectOnLoad 目录加载完成后应用待选中项（左右键导航的恢复），
+// 匹配不到（目录刚被删等）就回落到第一项。条目还没加载出来时不消费
+// selectOnLoad（本地栏异步加载的空帧会先到这里），等加载完的那帧再应用。
+func (a *App) applySelectOnLoad(p *pane, entries []vfs.Info) {
+	if len(entries) == 0 {
+		return
+	}
+	want := p.selectOnLoad
+	p.selectOnLoad = ""
+	sel := 0
+	if want != "" && want != "-" {
+		for i, e := range entries {
+			if e.Path == want {
+				sel = i
+				break
+			}
+		}
+	}
+	p.selected = sel
+	p.selPath = entries[sel].Path
+	p.chosen.Clear()
+	p.chosen.Add(entries[sel].Path)
+	// 调用点在 paneFiles 排序之后，表状态本帧已建好，直接同步与滚动
+	if p.tableState != nil {
+		p.tableState.Choose(sel)
+		p.tableState.ScrollIntoView(sel)
+	}
 }
 
 // toolbar 顶部全局工具栏（作用于选中的一侧；简化：云端操作放云端栏头）。
@@ -1133,11 +1219,6 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 	if p.query != "" {
 		entries = p.results
 	}
-	cols := []ui.TableColumn{
-		{Title: "名称", Sortable: true},
-		{Title: "大小", Width: 80, Align: ui.End, Sortable: true},
-		{Title: "修改时间", Width: 150, Sortable: true},
-	}
 	if p.loadErr != "" && p.query == "" {
 		ui.Text(c, "加载失败: "+p.loadErr).TextColor(c.Theme().Danger).Padding(16)
 		return
@@ -1148,6 +1229,29 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		p.tableState = &ui.ListState{Selected: &sel}
 	} else {
 		p.tableState.Selected = &sel
+	}
+	// 键盘导航态：用 Themed 隐藏行悬浮灰底（SurfaceHover 换成背景色）。
+	// 壳必须恒定存在——kbNav 关时传 nil（普通 Column），否则表格的元素
+	// 树每帧在"有壳/无壳"间切换，mygo 视作表格重建，键盘移动丢帧
+	var noHover *ui.Theme
+	if a.kbNav {
+		base := *c.Theme()
+		base.SurfaceHover = c.Theme().Background
+		noHover = &base
+	}
+	ui.Themed(c, noHover).Grow(1).Fill().Children(func() {
+		a.paneFilesTable(c, p, entries, n, &sel)
+	})
+}
+
+// paneFilesTable 表本体（含右键菜单、双击/回车打开、选中提交）。
+// kbNav 时经 Themed 包裹调用以隐藏悬浮色；鼠标移动由 mouseMoves 检测。
+func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, selPtr *int) {
+	sel := *selPtr
+	cols := []ui.TableColumn{
+		{Title: "名称", Sortable: true},
+		{Title: "大小", Width: 80, Align: ui.End, Sortable: true},
+		{Title: "修改时间", Width: 150, Sortable: true},
 	}
 	state := p.tableState
 	// 表头排序：框架管理 state.Sort（点击 Sortable 列头切换正/倒序并显示
@@ -1163,6 +1267,12 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		state.ScrollTo(0, ui.Start)
 	}
 	sortEntries(entries, p.sortCol, p.sortDesc)
+	// 左右键导航恢复的选中：在排序后的 entries 上按路径匹配（排序前行号
+	// 会错位，导致上下键从错误的行开始跳）。加载中不应用——本地栏异步
+	// 加载完成前 entries 还是旧目录的内容。
+	if p.selectOnLoad != "" && p.query == "" && !p.loading {
+		a.applySelectOnLoad(p, entries)
+	}
 	// 多选：键用 vpath，随条目走；Cmd/Ctrl 点击切换、Shift 范围选择由
 	// 框架内建。单选（Selected）仍是"当前行"，双击/回车用它打开。
 	state.Key = func(i int) any {
@@ -1238,6 +1348,20 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 			openRow = row
 		}
 	}).Grow(1).Fill().MinHeight(0)
+	// 键盘导航态下检测鼠标移动：PointerPosition 要求元素追踪指针，鼠标
+	// 在表上移动会重建视图——读到位置变了就退出键盘态，恢复悬浮高亮。
+	// lastMouseX 为 NaN 表示还没有基准位置：第一次只记录不退出（键盘操
+	// 作后指针仍停在表上，位置是现成的，不能当成"鼠标动了"）
+	if a.kbNav {
+		if x, y, over := table.PointerPosition(); over {
+			if p.lastMouseX != p.lastMouseX { // NaN：尚无基准
+				p.lastMouseX, p.lastMouseY = x, y
+			} else if x != p.lastMouseX || y != p.lastMouseY {
+				p.lastMouseX, p.lastMouseY = x, y
+				a.kbNav = false
+			}
+		}
+	}
 	// 右键空白处（未落在行 cell 上）也弹菜单：有多选时弹行菜单（批量
 	// 操作选中项，Finder 习惯——选中块内列间空白也按行处理），否则按
 	// 当前目录操作
@@ -1253,12 +1377,20 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		}
 		a.blankMenuItems(m, p)
 	}, a.menuLook(c))
+	// 表构建期间，表格的按键移动经 tableState.Selected（指向 paneFiles
+	// 的 sel）写回；这里重新读回，下面的提交逻辑才能看到新行号——用
+	// 开头复制的旧值会丢掉表格的移动（表现为选中卡住不动）
+	sel = *selPtr
 	if table.Submitted() {
 		openRow = sel
 	}
 	if sel != p.selected {
 		p.selected = sel
 		a.lastPane = p.side
+		// 选择变化（点击或表格内建上下键移动）：进入键盘导航态——悬浮
+		// 灰底会盖住蓝色选中色，选择后指针多半就停在这行上，让蓝色露出
+		// 来；指针再移动即恢复悬浮
+		a.enterKbNav()
 		if sel >= 0 && sel < n {
 			p.selPath = entries[sel].Path
 		}

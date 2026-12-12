@@ -123,6 +123,7 @@ func (a *App) previewTarget() (p *pane, e vfs.Info, ok bool) {
 
 // togglePreview 空格键：开着就关，否则预览当前选中项。
 func (a *App) togglePreview() {
+	a.enterKbNav()
 	if a.preview.open {
 		a.closePreview()
 		return
@@ -259,6 +260,7 @@ func statCloudDir(st *cache.Store, dir string) previewDirInfo {
 // previewStep 预览打开时按上下键：切换预览同目录的上/下一个条目
 // （QuickLook 习惯）。纯键盘，不改表格选中。
 func (a *App) previewStep(delta int) {
+	a.enterKbNav()
 	p, _, ok := a.previewTarget()
 	if !ok || len(p.entries) == 0 {
 		return
