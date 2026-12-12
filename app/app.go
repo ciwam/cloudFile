@@ -430,10 +430,12 @@ func sameEntries(a, b []vfs.Info) bool {
 
 // navigatePane 切换某一栏的目录。
 func (a *App) navigatePane(p *pane, dir string) {
-	a.win.Update(func() {
-		p.cwd = dir
-		p.query = ""
-	})
+	// 调用点都在主线程 build 帧内（双击/上级按钮），直接改 cwd：
+	// win.Update 会把赋值排到下一帧，refreshPane 的 snapshotCwd 就读到
+	// 旧目录，加载结果与已更新的 cwd 不符而被丢弃——表现为"进了目录
+	// 但列表不刷新"
+	p.cwd = dir
+	p.query = ""
 	a.refreshPane(p)
 	if p.side == "cloud" {
 		a.verifyDirAsync(dir)
