@@ -37,6 +37,11 @@ type pane struct {
 	selected  int    // 表格选中行
 	selPath   string // 选中项 vpath
 
+	// sortCol/sortDesc 是表头排序状态：点击列名切换正/倒序。entries 按
+	// 此排序展示；上次持久排序不保留，切目录恢复默认（名称正序，目录在前）。
+	sortCol  string // ""=默认（名称正序目录在前），"名称"/"大小"/"修改时间"
+	sortDesc bool
+
 	// tableState 跨帧持有：mygo 的 List/Table 要求每帧用同一个
 	// ListState，每帧新建会把列表当成"刚换的新列表"，用户滚动被丢弃
 	// （表现为触控板滑动无效、画面回弹）。导航到新目录时置 nil 重建。
@@ -133,6 +138,8 @@ func Run(fs vfs.FS, store *cache.Store) error {
 	a.cfg = cfg
 	a.mcpPortText = fmt.Sprintf("%d", cfg.MCPPort)
 	a.startDirText = cfg.LocalStartDir
+	a.local.sortCol, a.local.sortDesc = cfg.LocalSortCol, cfg.LocalSortDesc
+	a.cloud.sortCol, a.cloud.sortDesc = cfg.CloudSortCol, cfg.CloudSortDesc
 	if dir := strings.TrimSpace(cfg.LocalStartDir); dir != "" {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
 			a.local.cwd = strings.TrimPrefix(dir, "/")
@@ -455,11 +462,11 @@ func (a *App) loadLocal(dir string) ([]vfs.Info, error) {
 		})
 	}
 	// 目录在前，各自按名称排序
-	sortEntries(out)
+	sortByName(out)
 	return out, nil
 }
 
-func sortEntries(entries []vfs.Info) {
+func sortByName(entries []vfs.Info) {
 	for i := 1; i < len(entries); i++ {
 		for j := i; j > 0; j-- {
 			a, b := entries[j], entries[j-1]
@@ -1039,6 +1046,51 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 	})
 }
 
+// saveSortState 把某栏的排序状态持久化到 config（下次启动恢复）。
+func (a *App) saveSortState(p *pane) {
+	if p.side == "local" {
+		a.cfg.LocalSortCol, a.cfg.LocalSortDesc = p.sortCol, p.sortDesc
+	} else {
+		a.cfg.CloudSortCol, a.cfg.CloudSortDesc = p.sortCol, p.sortDesc
+	}
+	if err := a.cfg.Save(); err != nil {
+		logf("配置保存失败: %v", err)
+	}
+}
+
+// sortEntries 就地排序条目，完全按当前排序列比较（目录不特殊处理，
+// 与文件混排——Finder 的修改时间视图行为）。默认列（名称）大小写不敏感。
+func sortEntries(entries []vfs.Info, col string, desc bool) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		var less bool
+		switch col {
+		case "大小":
+			less = a.Size < b.Size
+		case "修改时间":
+			less = a.ModTime.Before(b.ModTime)
+		default:
+			less = strings.ToLower(a.Name) < strings.ToLower(b.Name)
+		}
+		if desc {
+			return !less && !equalEntry(a, b, col)
+		}
+		return less
+	})
+}
+
+// equalEntry 判断两条目在当前排序列上是否相等（倒序时相等的元素不反转）。
+func equalEntry(a, b vfs.Info, col string) bool {
+	switch col {
+	case "大小":
+		return a.Size == b.Size
+	case "修改时间":
+		return a.ModTime.Equal(b.ModTime)
+	default:
+		return strings.EqualFold(a.Name, b.Name)
+	}
+}
+
 // paneFiles 某栏的文件表（或搜索结果）。
 func (a *App) paneFiles(c *ui.Context, p *pane) {
 	entries := p.entries
@@ -1046,9 +1098,9 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		entries = p.results
 	}
 	cols := []ui.TableColumn{
-		{Title: "名称"},
-		{Title: "大小", Width: 80, Align: ui.End},
-		{Title: "修改时间", Width: 150},
+		{Title: "名称", Sortable: true},
+		{Title: "大小", Width: 80, Align: ui.End, Sortable: true},
+		{Title: "修改时间", Width: 150, Sortable: true},
 	}
 	if p.loadErr != "" && p.query == "" {
 		ui.Text(c, "加载失败: "+p.loadErr).TextColor(c.Theme().Danger).Padding(16)
@@ -1062,6 +1114,19 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		p.tableState.Selected = &sel
 	}
 	state := p.tableState
+	// 表头排序：框架管理 state.Sort（点击 Sortable 列头切换正/倒序并显示
+	// 箭头），应用读它排序数据；sortCol/sortDesc 持久化到 config。
+	if state.Sort == nil {
+		state.Sort = &ui.SortOrder{Column: p.sortCol, Descending: p.sortDesc}
+	} else if state.Sort.Column != p.sortCol || state.Sort.Descending != p.sortDesc {
+		p.sortCol = state.Sort.Column
+		p.sortDesc = state.Sort.Descending
+		a.saveSortState(p)
+		// 排序变化后滚回顶部：排序后的第一行在顶部，视口停在原处会让用户
+		// 以为"展示的是最下面的"
+		state.ScrollTo(0, ui.Start)
+	}
+	sortEntries(entries, p.sortCol, p.sortDesc)
 	// 多选：键用 vpath，随条目走；Cmd/Ctrl 点击切换、Shift 范围选择由
 	// 框架内建。单选（Selected）仍是"当前行"，双击/回车用它打开。
 	state.Key = func(i int) any {

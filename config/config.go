@@ -25,6 +25,11 @@ type Config struct {
 	LocalStartDir string `json:"local_start_dir"`
 	// 启动自动校验范围："three"（根目录起三层，默认）或 "tree"（整树一次拉取）
 	VerifyMode string `json:"verify_mode"`
+	// 文件列表排序（本地/云端各一组）：列名 + 是否倒序
+	LocalSortCol   string `json:"local_sort_col"`
+	LocalSortDesc  bool   `json:"local_sort_desc"`
+	CloudSortCol   string `json:"cloud_sort_col"`
+	CloudSortDesc  bool   `json:"cloud_sort_desc"`
 	// MCP：允许 AI 代理通过本地 MCP 服务连接
 	MCPEnabled bool `json:"mcp_enabled"`
 	MCPPort    int  `json:"mcp_port"`
