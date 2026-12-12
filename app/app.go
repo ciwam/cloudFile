@@ -927,7 +927,9 @@ func (a *App) view(c *ui.Context) {
 	if a.showTrans {
 		ui.SplitVertical(c, &a.panelHeight,
 			func() {
-				ui.Row(c).Grow(1).Children(func() {
+				// Stretch：Row 默认垂直居中、不拉伸子项，paneView 的内容高度
+				// 会成为 Row 的最小高度，把面板底部推出窗口外
+				ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
 					a.paneView(c, a.local, "本地文件", icons.Disk)
 					a.paneView(c, a.cloud, "123 网盘", icons.Cloud)
 				})
@@ -998,7 +1000,7 @@ type cloudDrag struct{ Paths []string }
 // 与 Finder 拖入的文件。
 func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 	t := c.Theme()
-	col := ui.Column(c).Grow(1).Fill().MinWidth(360).Border(1, t.Border)
+	col := ui.Column(c).Grow(1).Fill().MinWidth(360).MinHeight(0).Border(1, t.Border)
 	a.setupDrop(c, p, col)
 	col.Children(func() {
 		// 栏头
@@ -1033,7 +1035,7 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 		// 文件区
 		a.paneFiles(c, p)
 		// 状态行
-		ui.Row(c).Padding(6, 12).Gap(12).Children(func() {
+		ui.Row(c).Padding(6, 12).Gap(12).Shrink(0).Children(func() {
 			dir := p.cwd
 			if dir == "." {
 				dir = "根目录"
@@ -1209,7 +1211,7 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		if cell.RowDoubleClicked() {
 			openRow = row
 		}
-	}).Grow(1).Fill()
+	}).Grow(1).Fill().MinHeight(0)
 	// 右键空白处（未落在行 cell 上）也弹菜单：有多选时弹行菜单（批量
 	// 操作选中项，Finder 习惯——选中块内列间空白也按行处理），否则按
 	// 当前目录操作
@@ -1755,6 +1757,18 @@ func (a *App) indexPanel(c *ui.Context) {
 				ui.Text(c, "尚未索引").TextColor(t.TextMuted)
 			}
 			ui.Spacer(c)
+			// 重建索引/停止放标题行：面板底部可能被双栏内容的最小高度推出窗口外
+			if a.idxRunning {
+				if !a.idxNeedStop {
+					if ui.Button(c.Key("index-stop"), "停止").Clicked() {
+						a.stopIndexJob()
+					}
+				} else {
+					ui.Text(c, "正在停止…").TextColor(t.TextMuted)
+				}
+			} else if ui.PrimaryButton(c.Key("index-rebuild"), "重建索引").Clicked() {
+				a.startIndexJob(false)
+			}
 			if ui.Button(c.Key("index-close"), "×").Clicked() {
 				a.showTrans = false
 			}
@@ -1777,20 +1791,6 @@ func (a *App) indexPanel(c *ui.Context) {
 				ui.Text(c, a.idxNotice).TextColor(t.TextMuted)
 			} else if a.idxErr == "" {
 				ui.Text(c, "索引用于加速云端目录浏览与搜索，不影响云端数据。").TextColor(t.TextMuted).Wrap()
-			}
-		})
-		// 底部操作：重建索引 / 停止
-		ui.Row(c).Padding(0, 14, 8, 8).Gap(8).Justify(ui.End).Children(func() {
-			if a.idxRunning {
-				if !a.idxNeedStop {
-					if ui.Button(c.Key("index-stop"), "停止").Clicked() {
-						a.stopIndexJob()
-					}
-				} else {
-					ui.Text(c, "正在停止…").TextColor(t.TextMuted)
-				}
-			} else if ui.PrimaryButton(c.Key("index-rebuild"), "重建索引").Clicked() {
-				a.startIndexJob(false)
 			}
 		})
 	})
