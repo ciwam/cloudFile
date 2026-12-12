@@ -93,6 +93,7 @@ func Run(fs vfs.FS, store *cache.Store) error {
 			Height:  720,
 			Content: ui.View(a.view),
 		})
+		a.refreshPane(a.local)
 		a.refreshPane(a.cloud)
 		a.verifyDirAsync(".")
 	})
