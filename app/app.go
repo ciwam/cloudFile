@@ -80,10 +80,9 @@ type App struct {
 	// 123 盘 LIST 最终一致性：刚删除的条目会瞬时残留在结果里、刚创建的可能
 	// 短暂缺失（实测抖动窗口可达数秒，且各次 PROPFIND 结果不一致）。
 	// verifyDirAsync 用"首见时间 + 宽限"确认：条目首次出现/缺失后经过
-	// verifyConfirmDelay 仍维持原状态，才写入/删除缓存并更新视图。
-	verifySeen    map[string]map[string]int       // dir -> path -> 连续出现次数
-	verifyMissing map[string]map[string]int       // dir -> path -> 连续缺失次数
-	verifyAt      map[string]map[string]time.Time // dir -> path -> 状态首见时间
+	// 宽限仍维持原状态，才写入/删除缓存并更新视图。只追踪与缓存有差异的
+	// 待确认路径，确认落地即清除，不随浏览的目录数增长。
+	verify map[string]map[string]*entryVerify // dir -> path -> 待确认状态
 
 	// 索引任务（后台全量索引/校验，底部面板"索引"Tab 展示进度）
 	idxRunning  bool   // 任务进行中（索引或校验）

@@ -180,10 +180,18 @@ func (a *App) forceRefreshCloud(dir string) {
 	}()
 }
 
+// entryVerify 一条待确认的缓存差异：云端与缓存不一致的路径及其状态与
+// 首见时间。确认落地或差异消失后即从追踪表清除。
+type entryVerify struct {
+	present bool      // true=云端有而缓存无（候选新增），false=云端无而缓存有（候选删除）
+	since   time.Time // 该状态首见时间
+}
+
 // verifyDirAsync 后台单层校验云端目录与缓存是否一致。
 // 123 盘 LIST 有最终一致性（实测同一目录相邻两次 PROPFIND 结果可能不同，
-// 抖动窗口达数秒），单次结果不可直接采信：条目新出现/新缺失后经过
-// verifyConfirmDelay 仍维持原状态才写缓存/删除并更新视图，期间静默。
+// 抖动窗口达数秒），单次结果不可直接采信：与缓存有差异的条目经过宽限
+// 仍维持原状态才写缓存/删除并更新视图，期间静默。只追踪差异路径，
+// 确认落地即清除，追踪表不随浏览的目录数增长。
 func (a *App) verifyDirAsync(dir string) {
 	go func() {
 		cloud, err := a.fs.List(context.Background(), dir)
@@ -195,77 +203,96 @@ func (a *App) verifyDirAsync(dir string) {
 		for _, e := range cloud {
 			cloudSet[e.Path] = e
 		}
+		cachedList, _, _ := a.store.List(context.Background(), dir)
+		cachedSet := map[string]bool{}
+		for _, e := range cachedList {
+			cachedSet[e.Path] = true
+		}
 
 		a.mu.Lock()
-		if a.verifySeen == nil {
-			a.verifySeen = map[string]map[string]int{}
+		if a.verify == nil {
+			a.verify = map[string]map[string]*entryVerify{}
 		}
-		if a.verifyMissing == nil {
-			a.verifyMissing = map[string]map[string]int{}
+		m := a.verify[dir]
+		if m == nil {
+			m = map[string]*entryVerify{}
 		}
-		if a.verifyAt == nil {
-			a.verifyAt = map[string]map[string]time.Time{}
-		}
-		for _, m := range []map[string]map[string]int{a.verifySeen, a.verifyMissing} {
-			if m[dir] == nil {
-				m[dir] = map[string]int{}
+		observe := func(path string, present bool) {
+			if v, ok := m[path]; ok {
+				if v.present != present {
+					v.present, v.since = present, now // 状态翻转：重新计时
+				}
+				return
 			}
+			m[path] = &entryVerify{present: present, since: now}
 		}
-		if a.verifyAt[dir] == nil {
-			a.verifyAt[dir] = map[string]time.Time{}
-		}
-		seen, missing, at := a.verifySeen[dir], a.verifyMissing[dir], a.verifyAt[dir]
-		// 记录本轮每个 path 的状态与首见时间；状态翻转的路径重置计时
-		state := func(path string, inCloud bool) {
-			cur := 0
-			if inCloud {
-				cur = 1
+		// 已与缓存一致的路径停止追踪；仍在差异中的翻转状态重新计时
+		for path := range m {
+			inCloud := false
+			if _, ok := cloudSet[path]; ok {
+				inCloud = true
 			}
-			prev := seen[path]
-			if prev != cur {
-				at[path] = now // 状态翻转：重新计时
-			}
-			if _, ok := at[path]; !ok {
-				at[path] = now // 首次见到
-			}
-			seen[path] = cur
-			if inCloud {
-				delete(missing, path)
-			}
-		}
-		for path := range seen {
-			if _, ok := cloudSet[path]; !ok {
-				state(path, false)
+			if cachedSet[path] == inCloud {
+				delete(m, path)
+			} else {
+				observe(path, inCloud)
 			}
 		}
 		for path := range cloudSet {
-			state(path, true)
+			if !cachedSet[path] {
+				observe(path, true)
+			}
 		}
-		// 经过宽限期状态仍稳定（连续同一状态）的才生效。
+		for path := range cachedSet {
+			if _, ok := cloudSet[path]; !ok {
+				observe(path, false)
+			}
+		}
+		// 经过宽限期状态仍稳定的差异才生效。
 		// 近期在本应用删除过的条目（墓碑）即使云端 LIST 仍残留也不写入——
-		// 123 盘删除后的 PROPFIND 残留窗口达分钟级，宽限挡不住。
+		// 123 盘删除后的 PROPFIND 残留窗口达分钟级，宽限挡不住，保持追踪。
 		var stable []vfs.Info
 		var gone []string
-		for path, e := range cloudSet {
-			if seen[path] != 1 || now.Sub(at[path]) < verifyAddDelay {
-				continue
+		for path, v := range m {
+			delay := verifyDeleteDelay
+			if v.present {
+				delay = verifyAddDelay
+				if a.store.Tombstoned(context.Background(), path, tombstoneTTL) {
+					continue
+				}
 			}
-			if a.store.Tombstoned(context.Background(), path, tombstoneTTL) {
-				continue
+			if now.Sub(v.since) >= delay {
+				if v.present {
+					stable = append(stable, cloudSet[path])
+				} else {
+					gone = append(gone, path)
+				}
+				delete(m, path) // 已落地，不再追踪
 			}
-			stable = append(stable, e)
 		}
-		cachedList, _, _ := a.store.List(context.Background(), dir)
-		for _, cur := range cachedList {
-			if _, ok := cloudSet[cur.Path]; !ok {
-				if missing[cur.Path] == 0 {
-					missing[cur.Path] = 1
-					at[cur.Path] = now
+		if len(m) == 0 {
+			delete(a.verify, dir)
+		} else {
+			a.verify[dir] = m
+		}
+		// 还有待确认的差异：按最早到期的宽限时刻安排一次复检——否则用户
+		// 停在目录里不动，永远等不到第二次校验，删除收敛就得靠来回导航
+		// 触发。复检后无差异则不再续期，自动停止。
+		if len(m) > 0 {
+			next := now.Add(verifyAddDelay)
+			for _, v := range m {
+				delay := verifyDeleteDelay
+				if v.present {
+					delay = verifyAddDelay
 				}
-				if now.Sub(at[cur.Path]) >= verifyDeleteDelay {
-					gone = append(gone, cur.Path)
+				if at := v.since.Add(delay); at.Before(next) {
+					next = at
 				}
 			}
+			go func() {
+				time.Sleep(time.Until(next))
+				a.verifyDirAsync(dir)
+			}()
 		}
 		a.mu.Unlock()
 
