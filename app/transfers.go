@@ -255,21 +255,25 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 
 // downloadTree 递归下载云端目录到 destDir（remote 的目录名不追加，
 // 调用方决定目标布局；条目相对 remote 的路径作为 destDir 内的相对结构）。
-func (a *App) downloadTree(remote, destDir string) {
+// 返回入队的任务 ID（回迁删除前据此校验下载成败）。
+func (a *App) downloadTree(remote, destDir string) []int {
+	var ids []int
 	items, err := a.fs.List(context.Background(), remote)
 	if err != nil {
 		logf("[下载树] %s 列目录失败: %v", remote, err)
-		return
+		return nil
 	}
 	_ = os.MkdirAll(destDir, 0o755)
 	for _, it := range items {
 		name := strings.TrimPrefix(strings.TrimPrefix(it.Path, remote), "/")
 		if it.IsDir {
-			a.downloadTree(it.Path, filepath.Join(destDir, name))
+			ids = append(ids, a.downloadTree(it.Path, filepath.Join(destDir, name))...)
 			continue
 		}
-		a.tq.EnqueueDownload(it.Path, filepath.Join(destDir, name), it.Size)
+		t := a.tq.EnqueueDownload(it.Path, filepath.Join(destDir, name), it.Size)
+		ids = append(ids, t.ID)
 	}
+	return ids
 }
 
 // startMigrate 下载云端条目到本地（多选时逐个入队），delRemote 时校验后删云端副本。
@@ -287,9 +291,10 @@ func (a *App) startMigrate(delRemote bool) {
 			return
 		}
 		logf("[下载] 开始 %d 项 → %s 删云端=%v", len(remotes), dests[0], delRemote)
+		var ids []int
 		win.Update(func() {
 			for _, remote := range remotes {
-				a.downloadTree(remote, filepath.Join(dests[0], filepath.Base(remote)))
+				ids = append(ids, a.downloadTree(remote, filepath.Join(dests[0], filepath.Base(remote)))...)
 			}
 			a.showTrans = true
 		})
@@ -297,21 +302,39 @@ func (a *App) startMigrate(delRemote bool) {
 			go func() {
 				deadline := time.Now().Add(2 * time.Hour)
 				for time.Now().Before(deadline) {
-					if a.tq.ActiveCount() == 0 {
-						for _, remote := range remotes {
-							if derr := a.fs.Delete(context.Background(), remote); derr != nil {
-								logf("[回迁] 删云端失败 %s: %v", remote, derr)
-							}
-							_ = a.store.Delete(context.Background(), remote)
+					if a.tq.ActiveCount() != 0 {
+						time.Sleep(time.Second)
+						continue
+					}
+					// 数据安全：任何下载任务未成功（失败/取消/丢记录）就不删
+					// 云端原文件——宁可少删，不可误删
+					states := a.tq.StatesByID(ids)
+					var failed []string
+					for _, tk := range states {
+						if tk.State != transfer.StateDone {
+							failed = append(failed, tk.Remote)
 						}
-						logf("[回迁] 已删除 %d 个云端副本", len(remotes))
+					}
+					if len(failed) > 0 {
+						logf("[回迁] %d 个下载未成功，云端副本保留（不删除）", len(failed))
 						win.Update(func() {
-							a.refreshPane(a.cloud)
+							a.cloud.loadErr = fmt.Sprintf("有 %d 个文件下载未成功，云端副本已保留", len(failed))
 						})
 						return
 					}
-					time.Sleep(time.Second)
+					for _, remote := range remotes {
+						if derr := a.fs.Delete(context.Background(), remote); derr != nil {
+							logf("[回迁] 删云端失败 %s: %v", remote, derr)
+						}
+						_ = a.store.Delete(context.Background(), remote)
+					}
+					logf("[回迁] 已删除 %d 个云端副本", len(remotes))
+					win.Update(func() {
+						a.refreshPane(a.cloud)
+					})
+					return
 				}
+				logf("[回迁] 等待下载完成超时（2 小时），云端副本保留")
 			}()
 		}
 	}()

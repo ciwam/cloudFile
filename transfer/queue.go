@@ -489,6 +489,23 @@ func (q *Queue) Cancel(id int) {
 	}
 }
 
+// StatesByID 返回指定任务 ID 的状态拷贝（找不到的 ID 不在结果里）。
+func (q *Queue) StatesByID(ids []int) map[int]Task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	want := make(map[int]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	out := make(map[int]Task, len(ids))
+	for _, t := range q.tasks {
+		if want[t.ID] {
+			out[t.ID] = *t
+		}
+	}
+	return out
+}
+
 // ClearFinished 清除已完成/已取消/已失败的任务记录。
 func (q *Queue) ClearFinished() {
 	q.mu.Lock()
