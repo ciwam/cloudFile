@@ -507,7 +507,7 @@ func (a *App) previewView(c *ui.Context) {
 					ui.Image(c, pv.img).Grow(1).Fill()
 				case pv.kind == previewText && pv.isMarkdown && pv.text != "":
 					ui.Scroll(c).Grow(1).Fill().Children(func() {
-						renderMarkdown(c, pv.text)
+						mdView(c, pv.text)
 					})
 					if pv.trunc {
 						ui.Textf(c, "文件过大，仅显示前 %d MB", a.cfg.TextPreviewMB).
