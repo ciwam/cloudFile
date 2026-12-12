@@ -1,4 +1,5 @@
-// cloudfile 主程序。凭据优先 Keychain，首次运行从 .env.local 导入。
+// cloudfile 主程序。凭据密文存 SQLite（AES-GCM），密钥存系统级存储，
+// 首次运行从 .env.local 导入。
 package main
 
 import (
@@ -12,41 +13,11 @@ import (
 	"github.com/wangs/cloudFile/app"
 	"github.com/wangs/cloudFile/cache"
 	"github.com/wangs/cloudFile/config"
+	"github.com/wangs/cloudFile/credentials"
 	"github.com/wangs/cloudFile/webdav"
 )
 
 func main() {
-	cfg, err := config.Load()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "配置加载失败:", err)
-		os.Exit(1)
-	}
-
-	pwd, pwdErr := config.LoadPassword()
-	if pwdErr != nil {
-		// 首次运行：从 .env.local 导入并写入 Keychain
-		loadEnv(".env.local")
-		envUser := os.Getenv("WEBDAV_123_USERNAME")
-		envPwd := os.Getenv("WEBDAV_123_PASSWORD")
-		if envUser != "" && envPwd != "" {
-			cfg.Username = envUser
-			if envURL := os.Getenv("WEBDAV_123_URL"); envURL != "" {
-				cfg.Server = envURL
-			}
-			pwd = envPwd
-			if err := config.SavePassword(pwd); err != nil {
-				fmt.Fprintln(os.Stderr, "密码写入 Keychain 失败（本次会话用内存值）:", err)
-			}
-			_ = cfg.Save()
-			pwdErr = nil
-		}
-	}
-	if cfg.Username == "" || pwd == "" {
-		fmt.Fprintln(os.Stderr, "缺少凭据：请配置 .env.local（WEBDAV_123_URL/USERNAME/PASSWORD）后重启，应用会导入 Keychain")
-		os.Exit(1)
-	}
-	_ = pwdErr
-
 	store, err := cache.Open(cachePath())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "打开缓存失败:", err)
@@ -54,7 +25,40 @@ func main() {
 	}
 	defer store.Close()
 
-	fs := webdav.New(webdav.Config{BaseURL: cfg.Server, Username: cfg.Username, Password: pwd})
+	// 凭据：密文存 SQLite（AES-GCM），密钥存系统级存储（macOS Keychain）。
+	// 首次运行从 .env.local 导入。
+	creds, err := credentials.Open(store)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "凭据初始化失败:", err)
+		os.Exit(1)
+	}
+	c, err := creds.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取凭据失败:", err)
+		os.Exit(1)
+	}
+	if c.Username == "" || c.Password == "" {
+		loadEnv(".env.local")
+		envUser := os.Getenv("WEBDAV_123_USERNAME")
+		envPwd := os.Getenv("WEBDAV_123_PASSWORD")
+		if envUser == "" || envPwd == "" {
+			fmt.Fprintln(os.Stderr, "缺少凭据：请配置 .env.local（WEBDAV_123_URL/USERNAME/PASSWORD）后重启，应用会导入")
+			os.Exit(1)
+		}
+		c = credentials.Creds{
+			Server:   os.Getenv("WEBDAV_123_URL"),
+			Username: envUser,
+			Password: envPwd,
+		}
+		if err := creds.Save(c.Server, c.Username, c.Password); err != nil {
+			fmt.Fprintln(os.Stderr, "凭据保存失败（本次会话用内存值）:", err)
+		}
+	}
+	if c.Server == "" {
+		c.Server = config.DefaultServer // 凭据里没存地址时用默认
+	}
+
+	fs := webdav.New(webdav.Config{BaseURL: c.Server, Username: c.Username, Password: c.Password})
 	if err := app.Run(fs, store); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

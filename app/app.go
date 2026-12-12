@@ -91,6 +91,15 @@ type App struct {
 	verifyMissing map[string]map[string]int       // dir -> path -> 连续缺失次数
 	verifyAt      map[string]map[string]time.Time // dir -> path -> 状态首见时间
 
+	// 索引任务（后台全量索引/校验，底部面板"索引"Tab 展示进度）
+	idxRunning  bool   // 任务进行中（索引或校验）
+	idxDone     int    // 已处理条目数（索引时）
+	idxTotal    int    // 估算总条目数（校验完成前未知，索引时即快照长度）
+	idxErr      string // 失败信息
+	idxNotice   string // 最近一次完成通知（"校验完成，2 项更新"之类）
+	idxCancel   context.CancelFunc
+	idxNeedStop bool // 已请求取消，goroutine 尚未退出（期间按钮置灰）
+
 	mu sync.Mutex
 }
 
@@ -142,7 +151,7 @@ func Run(fs vfs.FS, store *cache.Store) error {
 		})
 		a.refreshPane(a.local)
 		a.refreshPane(a.cloud)
-		a.verifyDirAsync(".")
+		a.startupCloudSync()
 	})
 	return mygo.App.Run()
 }
@@ -690,6 +699,216 @@ func searchLocal(dir, q string) []vfs.Info {
 	return out
 }
 
+// ---------- 索引任务 ----------
+
+// startupCloudSync 启动时的云端缓存统一入口：
+//   - 从未索引过 / 上次索引中途退出：后台全量索引（整树一次拉取），带进度条；
+//   - 已有索引：按配置校验——"three" 根目录起三层逐层校验（复用 verify 宽限），
+//     "tree" 整树一次拉取做差量同步。跑完在索引面板留通知。
+func (a *App) startupCloudSync() {
+	ctx := context.Background()
+	if a.store.LastIndexed(ctx).IsZero() || a.store.IndexInterrupted(ctx) {
+		logf("[索引] 缓存为空或上次中断，启动全量索引")
+		a.startIndexJob(false)
+		return
+	}
+	if a.cfg.VerifyThree() {
+		go func() {
+			adds, dels, missing := a.verifyTree(ctx, ".", 3)
+			a.win.Update(func() {
+				if missing {
+					a.idxNotice = "云端不可达，校验未完成"
+					return
+				}
+				a.idxNotice = fmt.Sprintf("校验完成：新增 %d 项、移除 %d 项", adds, dels)
+			})
+		}()
+	} else {
+		a.startIndexJob(true) // 整树校验：同一套拉取，只是不先清空
+	}
+}
+
+// startIndexJob 后台全量索引（整树一次拉取 + 单事务差量同步）。
+// rebuild=true 为用户手动重建或整树校验（不设"进行中"中断标志之外的差别：
+// 两者都走 SyncAll 差量，旧条目由快照决定去留）。完成后刷新当前云端目录视图。
+func (a *App) startIndexJob(verifyOnly bool) {
+	if a.idxRunning {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.idxRunning = true
+	a.idxCancel = cancel
+	a.idxNeedStop = false
+	a.idxErr = ""
+	a.idxTotal = 0
+	if !verifyOnly {
+		a.idxDone = 0
+		_ = a.store.StartIndexing(ctx)
+	}
+	go func() {
+		defer cancel()
+		var items []vfs.Info
+		err := a.fs.Walk(ctx, ".", func(i vfs.Info) error {
+			items = append(items, i)
+			a.win.Update(func() { a.idxDone = len(items) })
+			return nil
+		})
+		if err != nil {
+			a.win.Update(func() { a.idxJobDone(verifyOnly, err) })
+			return
+		}
+		a.win.Update(func() { a.idxTotal = len(items) })
+		err = a.store.SyncAll(ctx, items, func(done int) {
+			a.win.Update(func() { a.idxDone = done })
+		})
+		a.win.Update(func() {
+			if err == nil && !verifyOnly {
+				_ = a.store.FinishIndexing(context.Background())
+			}
+			a.idxJobDone(verifyOnly, err)
+		})
+	}()
+}
+
+// idxJobDone 索引/整树校验收尾：更新状态、留通知、刷新当前云端目录。
+func (a *App) idxJobDone(verifyOnly bool, err error) {
+	a.idxRunning = false
+	a.idxCancel = nil
+	a.idxNeedStop = false
+	if err != nil {
+		if ctxErr := context.Canceled; err == ctxErr || strings.Contains(err.Error(), "context canceled") {
+			a.idxNotice = "已停止"
+		} else {
+			a.idxErr = err.Error()
+			a.idxNotice = ""
+		}
+		return
+	}
+	if verifyOnly {
+		a.idxNotice = fmt.Sprintf("整树校验完成，共 %d 项", a.idxTotal)
+	} else {
+		a.idxNotice = fmt.Sprintf("索引完成，共 %d 项", a.idxTotal)
+	}
+	// 当前在云端某目录则刷新视图（SyncAll 用差量，当前目录大概率有变化）
+	if a.cloud.cwd == "." {
+		entries, _, _ := a.store.List(context.Background(), ".")
+		a.cloud.entries = entries
+	} else {
+		a.refreshPane(a.cloud)
+		a.verifyDirAsync(a.cloud.cwd)
+	}
+}
+
+// stopIndexJob 用户点击"停止"。
+func (a *App) stopIndexJob() {
+	if a.idxCancel != nil {
+		a.idxNeedStop = true
+		a.idxCancel()
+	}
+}
+
+// verifyTree 逐层校验 depth 层（根为第 1 层）：每层 PROPFIND 后按 verify 宽限
+// 确认，同时向未访问的子目录递归。返回 (确认新增数, 确认移除数, 云端是否不可达)。
+// 复用 verifyDirAsync 的确认逻辑（该函数在 mu 锁内做判断，本函数顺序调用即可）。
+func (a *App) verifyTree(ctx context.Context, root string, depth int) (adds, dels int, missing bool) {
+	type job struct {
+		dir   string
+		level int
+	}
+	jobs := []job{{root, 1}}
+	for len(jobs) > 0 {
+		j := jobs[0]
+		jobs = jobs[1:]
+		add, del, err := a.verifyDirOnce(ctx, j.dir)
+		logf("[校验] %s: +%d -%d err=%v", j.dir, add, del, err)
+		if err != nil {
+			return adds, dels, true
+		}
+		adds += add
+		dels += del
+		if j.level < depth {
+			entries, ok, _ := a.store.List(ctx, j.dir)
+			if ok {
+				for _, e := range entries {
+					if e.IsDir {
+						jobs = append(jobs, job{e.Path, j.level + 1})
+					}
+				}
+			}
+		}
+	}
+	return adds, dels, false
+}
+
+// verifyDirOnce 对单目录做启动校验：PROPFIND 两次（隔 2 秒），只应用两次
+// 快照一致的差异——新增须两次都在，缺失须两次都缺。启动校验是一次性后台
+// 任务，没有 verifyDirAsync 的跨轮宽限，而 123 盘相邻两次 PROPFIND 结果
+// 可能漂移（实测抖动窗口达数秒），单次快照不可直接采信。两次快照完全相同
+// 时跳过第二次请求。
+func (a *App) verifyDirOnce(ctx context.Context, dir string) (adds, dels int, err error) {
+	cloud, err := a.fs.List(ctx, dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	cloudSet := map[string]vfs.Info{}
+	for _, e := range cloud {
+		cloudSet[e.Path] = e
+	}
+	cached, _, _ := a.store.List(ctx, dir)
+	cachedSet := map[string]vfs.Info{}
+	for _, c := range cached {
+		cachedSet[c.Path] = c
+	}
+	// 先算差异候选，有差异才复核
+	var addCandidates []vfs.Info
+	var goneCandidates []string
+	for _, e := range cloud {
+		if a.store.Tombstoned(ctx, e.Path, tombstoneTTL) {
+			continue
+		}
+		if c, ok := cachedSet[e.Path]; ok &&
+			c.Size == e.Size && c.ETag == e.ETag && c.IsDir == e.IsDir {
+			continue // 无变化
+		}
+		addCandidates = append(addCandidates, e)
+	}
+	for _, c := range cached {
+		if _, ok := cloudSet[c.Path]; !ok {
+			goneCandidates = append(goneCandidates, c.Path)
+		}
+	}
+	if len(addCandidates) == 0 && len(goneCandidates) == 0 {
+		return 0, 0, nil
+	}
+	select {
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	case <-time.After(2 * time.Second):
+	}
+	cloud2, err := a.fs.List(ctx, dir)
+	if err != nil {
+		return 0, 0, err // 复核失败不应用，宁保守
+	}
+	cloudSet2 := map[string]vfs.Info{}
+	for _, e := range cloud2 {
+		cloudSet2[e.Path] = e
+	}
+	for _, e := range addCandidates {
+		if c, ok := cloudSet2[e.Path]; ok &&
+			c.Size == e.Size && c.ETag == e.ETag && c.IsDir == e.IsDir {
+			_ = a.store.Put(ctx, e)
+			adds++
+		}
+	}
+	for _, path := range goneCandidates {
+		if _, ok := cloudSet2[path]; !ok {
+			_ = a.store.Delete(ctx, path)
+			dels++
+		}
+	}
+	return adds, dels, nil
+}
+
 // ---------- 视图 ----------
 
 func (a *App) view(c *ui.Context) {
@@ -699,11 +918,14 @@ func (a *App) view(c *ui.Context) {
 			a.paneView(c, a.local, "本地文件", icons.Disk)
 			a.paneView(c, a.cloud, "123 网盘", icons.Cloud)
 		})
-		// 传输面板停靠在窗口底部（进度/记录两个 Tab），工具栏"传输"按钮切换显示/隐藏
+		// 传输面板停靠在窗口底部（进度/记录/索引三个 Tab），工具栏"传输"按钮切换显示/隐藏
 		if a.showTrans {
-			if a.transTab == 1 {
+			switch a.transTab {
+			case 1:
 				a.historyPanel(c)
-			} else {
+			case 2:
+				a.indexPanel(c)
+			default:
 				a.transferPanel(c)
 			}
 		}
@@ -716,6 +938,14 @@ func (a *App) toolbar(c *ui.Context) {
 	ui.Toolbar(c, func() {
 		if ui.Button(c.Key("trans-toggle"), "传输").Clicked() {
 			a.showTrans = !a.showTrans
+		}
+		if ui.Button(c.Key("index-toggle"), "索引").Clicked() {
+			if a.showTrans && a.transTab == 2 {
+				a.showTrans = false
+			} else {
+				a.showTrans = true
+				a.transTab = 2
+			}
 		}
 		if ui.Button(c.Key("settings"), "设置").Clicked() {
 			a.mcpPortText = fmt.Sprintf("%d", a.cfg.MCPPort)
@@ -1207,6 +1437,10 @@ func (a *App) transferPanel(c *ui.Context) {
 				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked() {
 				a.transTab = 1
 			}
+			if a.transTab == 2 && ui.PrimaryButton(c.Key("tab-index"), "索引").Clicked() ||
+				a.transTab != 2 && ui.Button(c.Key("tab-index"), "索引").Clicked() {
+				a.transTab = 2
+			}
 			if a.transTab == 0 {
 				if active > 0 {
 					ui.Spinner(c)
@@ -1353,6 +1587,10 @@ func (a *App) historyPanel(c *ui.Context) {
 				a.transTab != 1 && ui.Button(c.Key("tab-history"), "记录").Clicked() {
 				a.transTab = 1
 			}
+			if a.transTab == 2 && ui.PrimaryButton(c.Key("tab-index"), "索引").Clicked() ||
+				a.transTab != 2 && ui.Button(c.Key("tab-index"), "索引").Clicked() {
+				a.transTab = 2
+			}
 			if a.transTab == 1 {
 				ui.Textf(c, "%d 条", len(sorted)).TextColor(t.TextMuted)
 			}
@@ -1433,6 +1671,65 @@ func searchPlaceholder(side string) string {
 		return "搜索云端文件"
 	}
 	return "搜索本地文件"
+}
+
+// indexPanel 底部面板的"索引"Tab：全量索引/启动校验的进度与操作。
+func (a *App) indexPanel(c *ui.Context) {
+	t := c.Theme()
+	last := a.store.LastIndexed(context.Background())
+	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
+		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+			if a.idxRunning {
+				ui.Spinner(c)
+				ui.Text(c, "正在索引云端文件…").TextColor(t.TextMuted)
+			} else if a.idxErr != "" {
+				ui.Text(c, "索引失败").TextColor(t.Danger)
+			} else if !last.IsZero() {
+				ui.Icon(c, icons.Check).Size(14, 14).TextColor(t.Success)
+				ui.Textf(c, "上次索引 %s", last.Format("2006-01-02 15:04")).TextColor(t.TextMuted)
+			} else {
+				ui.Text(c, "尚未索引").TextColor(t.TextMuted)
+			}
+			ui.Spacer(c)
+			if ui.Button(c.Key("index-close"), "×").Clicked() {
+				a.showTrans = false
+			}
+		})
+		ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Gap(8).Padding(0, 24).Children(func() {
+			if a.idxErr != "" {
+				ui.Text(c, a.idxErr).TextColor(t.Danger).Wrap()
+			}
+			if a.idxRunning {
+				if a.idxTotal > 0 {
+					frac := float64(a.idxDone) / float64(a.idxTotal)
+					ui.Progress(c, frac).Grow(1)
+					ui.Textf(c, "%d / %d 项 (%.0f%%)", a.idxDone, a.idxTotal, frac*100).TextColor(t.TextMuted)
+				} else {
+					ui.Progress(c, -1).Grow(1)
+					ui.Textf(c, "已获取 %d 项…", a.idxDone).TextColor(t.TextMuted)
+				}
+			} else if a.idxNotice != "" {
+				ui.Icon(c, icons.Check).Size(14, 14).TextColor(t.Success)
+				ui.Text(c, a.idxNotice).TextColor(t.TextMuted)
+			} else if a.idxErr == "" {
+				ui.Text(c, "索引用于加速云端目录浏览与搜索，不影响云端数据。").TextColor(t.TextMuted).Wrap()
+			}
+		})
+		// 底部操作：重建索引 / 停止
+		ui.Row(c).Padding(0, 14, 8, 8).Gap(8).Justify(ui.End).Children(func() {
+			if a.idxRunning {
+				if !a.idxNeedStop {
+					if ui.Button(c.Key("index-stop"), "停止").Clicked() {
+						a.stopIndexJob()
+					}
+				} else {
+					ui.Text(c, "正在停止…").TextColor(t.TextMuted)
+				}
+			} else if ui.PrimaryButton(c.Key("index-rebuild"), "重建索引").Clicked() {
+				a.startIndexJob(false)
+			}
+		})
+	})
 }
 
 // setupDrop 让整栏接收对侧拖出的值。云端栏还接收 Finder 拖入的文件。
@@ -1867,6 +2164,29 @@ func (a *App) dialogs(c *ui.Context) {
 			if ui.Button(c, "选择…").Clicked() {
 				a.pickStartDir()
 			}
+		})
+		ui.Text(c, "设置 — 缓存").Bold().Padding(8, 0, 0, 0)
+		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Text(c, "启动时自动校验范围")
+				ui.Text(c, "下次启动生效。手动重建索引时始终整树拉取。").TextColor(t.TextMuted).Wrap()
+			})
+			ui.Spacer(c)
+			sel := ui.SelectBase(c, &a.cfg.VerifyMode)
+			label := map[string]string{"three": "根目录起三层", "tree": "整树一次拉取"}
+			sel.Trigger.Padding(6, 10).Border(1, t.Border).Children(func() {
+				ui.Text(c, label[a.cfg.VerifyMode])
+			})
+			sel.Popup(func(panel ui.Element) {
+				panel.Padding(4).Background(t.Surface).Border(1, t.Border)
+				for _, mode := range []string{"three", "tree"} {
+					item := sel.Item(mode).Padding(6, 12)
+					if item.Highlighted() {
+						item.Background(t.Accent)
+					}
+					item.Children(func() { ui.Text(c, label[mode]) })
+				}
+			})
 		})
 		ui.Text(c, "设置 — 扩展").Bold()
 		ui.Text(c, "AI").Bold().Padding(8, 0, 0, 0)

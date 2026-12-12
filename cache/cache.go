@@ -5,7 +5,9 @@ package cache
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -14,7 +16,7 @@ import (
 )
 
 // schemaVersion 缓存表结构版本；不符则整库重建。
-const schemaVersion = 2
+const schemaVersion = 3
 
 // Store 本地缓存。
 type Store struct {
@@ -45,16 +47,25 @@ func (s *Store) init() error {
 	err := s.db.QueryRow(`SELECT version FROM schema_meta`).Scan(&v)
 	switch {
 	case err == nil && v == schemaVersion:
-		return nil
+		// 版本匹配仍补一遍建表（防历史半迁移状态：版本行在、表缺失）
+		_, err = s.db.Exec(createTables)
+		return err
 	case err == nil && v != schemaVersion:
-		// 版本不符，整库重建
-		if _, err := s.db.Exec(`DROP TABLE entries; DROP TABLE schema_meta;`); err != nil {
+		// 版本不符，整库重建（幂等：不存在的表跳过）
+		if _, err := s.db.Exec(`DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS tombstones; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS schema_meta;`); err != nil {
 			return err
 		}
 	case err != nil:
 		// 首次建库
 	}
-	_, err = s.db.Exec(`
+	if _, err := s.db.Exec(createTables); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO schema_meta (version) VALUES (?)`, schemaVersion)
+	return err
+}
+
+const createTables = `
 CREATE TABLE IF NOT EXISTS schema_meta (version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS entries (
 	parent TEXT NOT NULL,        -- 父目录 vpath，根子项的 parent 为 ''
@@ -71,9 +82,10 @@ CREATE TABLE IF NOT EXISTS tombstones (
 	path TEXT NOT NULL PRIMARY KEY,  -- 被删除的 vpath
 	deleted_at INTEGER NOT NULL      -- unix seconds
 );
-INSERT INTO schema_meta (version) VALUES (?);`, schemaVersion)
-	return err
-}
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT NOT NULL PRIMARY KEY,   -- indexing / indexed_at / entry_count
+	value TEXT NOT NULL
+);`
 
 // Info 转换vfs.Info → 行。
 func upsertStmt() string {
@@ -271,6 +283,127 @@ func (s *Store) Count(ctx context.Context) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries`).Scan(&n)
 	return n, err
+}
+
+// ---------- 索引状态 ----------
+
+// setMeta / getMeta 读写 meta 表。
+func (s *Store) setMeta(ctx context.Context, key, val string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		key, val)
+	return err
+}
+
+func (s *Store) getMeta(ctx context.Context, key string) (string, error) {
+	var v string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&v)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return v, err
+}
+
+// StartIndexing 标记索引开始；程序意外退出后标志残留，下次启动据此重索引。
+func (s *Store) StartIndexing(ctx context.Context) error {
+	return s.setMeta(ctx, "indexing", "1")
+}
+
+// FinishIndexing 清除进行中标志并记录完成时间与条目数。
+func (s *Store) FinishIndexing(ctx context.Context) error {
+	if err := s.setMeta(ctx, "indexing", ""); err != nil {
+		return err
+	}
+	if err := s.setMeta(ctx, "indexed_at", fmt.Sprintf("%d", time.Now().Unix())); err != nil {
+		return err
+	}
+	n, err := s.Count(ctx)
+	if err != nil {
+		return err
+	}
+	return s.setMeta(ctx, "entry_count", fmt.Sprintf("%d", n))
+}
+
+// IndexInterrupted 上次索引是否中途退出（未正常收尾）。
+func (s *Store) IndexInterrupted(ctx context.Context) bool {
+	v, err := s.getMeta(ctx, "indexing")
+	return err == nil && v == "1"
+}
+
+// LastIndexed 上次全量索引完成时间；从未索引过返回零值时间。
+func (s *Store) LastIndexed(ctx context.Context) time.Time {
+	v, _ := s.getMeta(ctx, "indexed_at")
+	sec, _ := strconv.ParseInt(v, 10, 64)
+	if sec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0)
+}
+
+// ---------- 键值元数据 ----------
+
+// SetMeta 写入键值元数据（索引状态、加密凭据等）。
+func (s *Store) SetMeta(ctx context.Context, key, val string) error {
+	return s.setMeta(ctx, key, val)
+}
+
+// GetMeta 读键值元数据；键不存在返回空串。
+func (s *Store) GetMeta(ctx context.Context, key string) (string, error) {
+	return s.getMeta(ctx, key)
+}
+
+// CleanTombstones 清理超过 maxAge 的墓碑（防表无限增长）。
+func (s *Store) CleanTombstones(ctx context.Context, maxAge time.Duration) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM tombstones WHERE deleted_at <= ?`, time.Now().Add(-maxAge).Unix())
+	return err
+}
+
+// SyncAll 用云端整树快照做一次差量同步（单事务，防半库）：
+// 快照中没有的旧条目删除（留墓碑），其余 upsert。进度按已处理条目数回报。
+func (s *Store) SyncAll(ctx context.Context, entries []vfs.Info, progress func(done int)) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	done := 0
+	stmt, err := tx.PrepareContext(ctx, upsertStmt())
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, e := range entries {
+		parent := vfsParent(e.Path)
+		if _, err := stmt.ExecContext(ctx,
+			parent, e.Name, e.Path, e.Size, boolInt(e.IsDir), e.ModTime.Unix(), e.ETag, time.Now().Unix()); err != nil {
+			return err
+		}
+		done++
+		if progress != nil {
+			progress(done)
+		}
+	}
+	// 删除快照里没有的旧条目（含墓碑，防校验把残留写回）
+	del, err := tx.PrepareContext(ctx, `
+DELETE FROM entries WHERE path NOT IN (SELECT value FROM json_each(?))`)
+	if err != nil {
+		return err
+	}
+	defer del.Close()
+	paths := make([]string, len(entries))
+	for i, e := range entries {
+		paths[i] = e.Path
+	}
+	b, _ := json.Marshal(paths)
+	if _, err := del.ExecContext(ctx, string(b)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tombstones`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func vfsParent(path string) string {

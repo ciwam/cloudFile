@@ -8,14 +8,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-
-	"github.com/egoist/mygo"
 )
 
-// Config 非敏感配置（凭据在 Keychain）。
+// Config 非敏感配置（凭据密文在缓存库，密钥在系统级存储——见 credentials 包）。
 type Config struct {
-	Server   string `json:"server"`
-	Username string `json:"username"`
 	// 传输与缓存
 	UploadConcurrency   int `json:"upload_concurrency"`
 	DownloadConcurrency int `json:"download_concurrency"`
@@ -27,6 +23,8 @@ type Config struct {
 	ConfirmDelete bool `json:"confirm_delete"`
 	// 本地文件页启动时打开的目录（空 = 用户主目录）
 	LocalStartDir string `json:"local_start_dir"`
+	// 启动自动校验范围："three"（根目录起三层，默认）或 "tree"（整树一次拉取）
+	VerifyMode string `json:"verify_mode"`
 	// MCP：允许 AI 代理通过本地 MCP 服务连接
 	MCPEnabled bool `json:"mcp_enabled"`
 	MCPPort    int  `json:"mcp_port"`
@@ -35,16 +33,19 @@ type Config struct {
 // Default 默认配置。
 func Default() *Config {
 	return &Config{
-		Server:              "https://webdav.123pan.cn/webdav",
 		UploadConcurrency:   3,
 		DownloadConcurrency: 3,
 		TempFileDays:        7,
 		DeleteAfterUpload:   false,
 		ConfirmDelete:       true,
+		VerifyMode:          "three",
 		MCPEnabled:          false,
 		MCPPort:             27879,
 	}
 }
+
+// VerifyThree 报告启动自动校验是否为"根目录起三层"模式（false = 整树）。
+func (c *Config) VerifyThree() bool { return c.VerifyMode != "tree" }
 
 // Dir 配置目录。
 func Dir() string {
@@ -75,6 +76,9 @@ func Load() (*Config, error) {
 	if cfg.MCPPort <= 0 {
 		cfg.MCPPort = 27879
 	}
+	if cfg.VerifyMode == "" {
+		cfg.VerifyMode = "three"
+	}
 	return cfg, nil
 }
 
@@ -87,26 +91,5 @@ func (c *Config) Save() error {
 	return os.WriteFile(path(), data, 0o600)
 }
 
-const passwordKey = "webdav-password"
-
-// SavePassword 存密码进 Keychain。
-func SavePassword(pwd string) error {
-	return mygo.Secrets.Set(passwordKey, []byte(pwd))
-}
-
-// LoadPassword 从 Keychain 读密码。
-func LoadPassword() (string, error) {
-	b, err := mygo.Secrets.Get(passwordKey)
-	return string(b), err
-}
-
-// PasswordStored 密码是否已存。
-func PasswordStored() bool {
-	_, err := LoadPassword()
-	return err == nil
-}
-
-// ClearPassword 删除 Keychain 中的密码。
-func ClearPassword() error {
-	return mygo.Secrets.Delete(passwordKey)
-}
+// DefaultServer 默认 WebDAV 地址（凭据里未单独存地址时使用）。
+const DefaultServer = "https://webdav.123pan.cn/webdav"

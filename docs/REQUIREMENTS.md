@@ -25,7 +25,7 @@
 
 - 服务器：`webdav.123pan.cn/webdav`（HTTPS）
 - 凭据：123 官网"工具中心 → 第三方挂载"生成应用密码（账号 + 应用密码），应用密码只授权指定文件夹
-- 凭据本地存储：不明文写入配置文件，用 macOS Keychain
+- 凭据本地存储：不明文写入配置文件。AES-256-GCM 加密后存本地 SQLite（缓存库 meta 表），加密密钥存系统级存储——macOS Keychain；Windows 移植时换 DPAPI（CryptProtectData）。密钥与密文分离，见 `credentials/` 包
 - 实现 `vfs.FS` 接口的 WebDAV 后端：列目录（PROPFIND）、上传（PUT）、下载（GET）、删除、重命名/移动、建目录
 - **同名冲突语义（接口层统一，非各后端自定）**：上传/重命名/建目录遇目标已存在时——覆盖 / 跳过 / 自动改名（`xxx(1).ext`）三选，逐个询问 + "本次全部应用此选择"；**绝不静默覆盖**（WebDAV PUT 默认覆盖，必须在 vfs 层拦截先 PROPFIND 检查）
 - 上传限制与错误透出：

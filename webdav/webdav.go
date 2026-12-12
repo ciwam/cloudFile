@@ -165,6 +165,12 @@ func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([
 		if !ok {
 			continue
 		}
+		// rel 是相对请求目录的（basePath=/webdav/<vpath>，剥掉后只剩目录内
+		// 相对部分）；vpath 必须带请求目录前缀。根目录（path="."）rel 已是
+		// 完整 vpath。Stat（Depth:0）单独修正，不经过这里的前缀拼接。
+		if !keepSelf && path != "." && path != "" && info.Path != "" {
+			info.Path = path + "/" + info.Path
+		}
 		if keepSelf || decHref != basePath {
 			out = append(out, info)
 		}

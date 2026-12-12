@@ -156,13 +156,12 @@ func main() {
 	}
 	check("搜索 b.txt 命中", err == nil && n == 1, fmt.Sprintf("n=%d err=%v", n, err))
 
-	// 8. 校验对齐：云端 Walk(root) 的条目（path 相对 root）都能在缓存找到（加 root 前缀）
+	// 8. 校验对齐：云端 Walk(root) 的条目（Path 为完整 vpath，见 vfs.Info 契约）都能在缓存找到
 	time.Sleep(2 * time.Second)
 	cloud := map[string]bool{}
 	fs.Walk(ctx, root, func(i vfs.Info) error { cloud[i.Path] = true; return nil })
 	missing := 0
-	for p := range cloud {
-		full := root + "/" + p
+	for full := range cloud {
 		items, _, _ := store.List(ctx, vfsParentForTest(full))
 		found := false
 		for _, it := range items {
