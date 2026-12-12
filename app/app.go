@@ -99,6 +99,11 @@ type App struct {
 	// 避免悬浮行与蓝色选中行混淆。鼠标在表上移动即退出。
 	kbNav bool
 
+	// dirSizes 文件夹递归大小缓存（键 = side + "/" + path），表格大小
+	// 列与空格预览共用。正在统计的目录记 -1 防止重复发起。
+	dirSizes map[string]int64
+	dirMu    sync.Mutex
+
 	panelKind    int             // 底部面板：0=进度 1=记录 2=索引
 	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
 
@@ -682,6 +687,15 @@ func (a *App) navigatePane(p *pane, dir string) {
 	p.selected, p.selPath = -1, ""
 	p.chosen.Clear()
 	p.tableState = nil // 新目录：重建表状态，滚动回顶部
+	// 文件夹大小缓存按目录前缀失效：本目录与所有子目录的大小可能已变
+	prefix := p.side + "/" + dir + "/"
+	a.dirMu.Lock()
+	for k := range a.dirSizes {
+		if strings.HasPrefix(k, prefix) || k == p.side+"/"+dir {
+			delete(a.dirSizes, k)
+		}
+	}
+	a.dirMu.Unlock()
 	// 同步读缓存：命中则本帧直接换数据，无任何中间帧（SQLite 单查询 <1ms），
 	// 这是消除"返回上级闪一下"的关键——异步 refreshPane 再快也要跨 goroutine
 	// 调度，必然有 1-2 帧渲染旧目录内容。未命中（真网络拉取）才走异步。
@@ -1248,6 +1262,7 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 // kbNav 时经 Themed 包裹调用以隐藏悬浮色；鼠标移动由 mouseMoves 检测。
 func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, selPtr *int) {
 	sel := *selPtr
+	t := c.Theme()
 	cols := []ui.TableColumn{
 		{Title: "名称", Sortable: true},
 		{Title: "大小", Width: 80, Align: ui.End, Sortable: true},
@@ -1337,7 +1352,11 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 				})
 			case 1:
 				if !e.IsDir {
-					ui.Text(c, a.fmtSize(e.Size))
+					ui.Text(c, a.fmtSize(e.Size)).TextColor(t.Text)
+				} else if sz, ok := a.dirSize(p, e); ok {
+					ui.Text(c, a.fmtSize(sz)).TextColor(t.Text)
+				} else {
+					ui.Text(c, "…").TextColor(t.TextMuted)
 				}
 			case 2:
 				ui.Text(c, e.ModTime.Format("2006-01-02 15:04")).SingleLine()
@@ -1671,6 +1690,41 @@ func (a *App) fmtSize(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+// dirSize 文件夹的递归大小：命中缓存直接返回；未命中显示占位并在后台
+// 统计（本地递归目录，云端查缓存索引树），完成后 Invalidate 刷新。
+// ok=false 表示尚在统计，调用方显示占位符。
+func (a *App) dirSize(p *pane, e vfs.Info) (int64, bool) {
+	key := p.side + "/" + e.Path
+	a.dirMu.Lock()
+	if sz, ok := a.dirSizes[key]; ok {
+		a.dirMu.Unlock()
+		if sz < 0 {
+			return 0, false // 统计中
+		}
+		return sz, true
+	}
+	if a.dirSizes == nil {
+		a.dirSizes = map[string]int64{}
+	}
+	a.dirSizes[key] = -1
+	a.dirMu.Unlock()
+
+	side, path, win := p.side, e.Path, a.win
+	go func() {
+		var info previewDirInfo
+		if side == "local" {
+			info = statLocalDir(localPath(path))
+		} else {
+			info = statCloudDir(a.store, path)
+		}
+		a.dirMu.Lock()
+		a.dirSizes[key] = info.size
+		a.dirMu.Unlock()
+		win.Update(func() {}) // 触发重绘，让 "…" 换成数字
+	}()
+	return 0, false
 }
 
 // transferPanel 底部停靠的传输队列面板：横向排开任务，活跃在前，
