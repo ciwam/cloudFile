@@ -1394,9 +1394,9 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 		if es := p.chosenEntries(entries); len(es) > 0 {
 			rp := closurePane{p, es[len(es)-1]}
 			if p.side == "local" {
-				a.rowMenu(rp, m)
+				a.rowMenu(c, rp, m)
 			} else {
-				a.cloudRowMenu(rp, m)
+				a.cloudRowMenu(c, rp, m)
 			}
 			return
 		}
@@ -1476,14 +1476,14 @@ func (a *App) menuLook(c *ui.Context) ui.PopoverMenuOptions {
 // 详细信息。多选（Cmd 点击、Shift 点击）时批量操作。
 func (a *App) rowContextMenu(c *ui.Context, cell ui.Element, p *pane, e vfs.Info) {
 	if p.side == "local" {
-		cell.PopoverMenu(func(m *ui.Menu) { a.rowMenu(closurePane{p, e}, m) }, a.menuLook(c))
+		cell.PopoverMenu(func(m *ui.Menu) { a.rowMenu(c, closurePane{p, e}, m) }, a.menuLook(c))
 	} else {
-		cell.PopoverMenu(func(m *ui.Menu) { a.cloudRowMenu(closurePane{p, e}, m) }, a.menuLook(c))
+		cell.PopoverMenu(func(m *ui.Menu) { a.cloudRowMenu(c, closurePane{p, e}, m) }, a.menuLook(c))
 	}
 }
 
 // rowMenu 本地栏行右键菜单（菜单打开时才跑，多选时批量）。
-func (a *App) rowMenu(rp closurePane, m *ui.Menu) {
+func (a *App) rowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 	p, e := rp.p, rp.e
 	a.retargetMenu(p, e)
 	es := p.chosenEntries(p.entries)
@@ -1514,6 +1514,13 @@ func (a *App) rowMenu(rp closurePane, m *ui.Menu) {
 			mygo.Shell.OpenPath(filepath.Dir(localPath(es[0].Path)))
 		}
 	}).Icon(icons.MenuFinder)
+	item("复制文件名", func() {
+		ns := make([]string, len(es))
+		for i, e := range es {
+			ns[i] = e.Name
+		}
+		c.WriteClipboard(strings.Join(ns, "\n"))
+	}).Icon(icons.MenuEdit)
 	item("移到废纸篓", func() {
 		for _, e := range es {
 			a.trashLocalEntry(e)
@@ -1528,7 +1535,7 @@ func (a *App) rowMenu(rp closurePane, m *ui.Menu) {
 }
 
 // cloudRowMenu 云端栏行右键菜单（多选时批量；重命名/详细信息只在单选时给）。
-func (a *App) cloudRowMenu(rp closurePane, m *ui.Menu) {
+func (a *App) cloudRowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 	p, e := rp.p, rp.e
 	a.retargetMenu(p, e)
 	es := p.chosenEntries(p.entries)
@@ -1547,6 +1554,13 @@ func (a *App) cloudRowMenu(rp closurePane, m *ui.Menu) {
 		}
 		a.confirmMigrate = true
 	}).Icon(icons.MenuDownload)
+	item("复制文件名", func() {
+		ns := make([]string, len(es))
+		for i, e := range es {
+			ns[i] = e.Name
+		}
+		c.WriteClipboard(strings.Join(ns, "\n"))
+	}).Icon(icons.MenuEdit)
 	m.Separator()
 	if len(es) == 1 {
 		item("重命名…", func() { a.renameMode, a.renameName = true, es[0].Name }).Icon(icons.MenuEdit)
