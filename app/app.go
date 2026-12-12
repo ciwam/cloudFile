@@ -2443,82 +2443,89 @@ func (a *App) dialogs(c *ui.Context) {
 	// 设置：文件（本地启动目录）+ 扩展 → AI → 通过 MCP 连接的代理
 	ui.Modal(c, &a.showMCPSet, func() {
 		t := c.Theme()
-		ui.Text(c, "设置 — 文件").Bold()
-		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				ui.Text(c, "启动时打开的本地目录")
-				ui.Text(c, "留空打开主目录。下次启动生效，保存后立即切换。").TextColor(t.TextMuted).Wrap()
-			})
-			ui.Spacer(c)
-		})
-		ui.Row(c).Gap(8).Padding(4, 0).Children(func() {
-			ui.TextInput(c, &a.startDirText).Grow(1).Placeholder(mustHome())
-			if ui.Button(c, "选择…").Clicked() {
-				a.pickStartDir()
-			}
-		})
-		ui.Text(c, "设置 — 缓存").Bold().Padding(8, 0, 0, 0)
-		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				ui.Text(c, "启动时自动校验范围")
-				ui.Text(c, "下次启动生效。手动重建索引时始终整树拉取。").TextColor(t.TextMuted).Wrap()
-			})
-			ui.Spacer(c)
-			sel := ui.SelectBase(c, &a.cfg.VerifyMode)
-			label := map[string]string{"three": "根目录起三层", "tree": "整树一次拉取"}
-			sel.Trigger.Padding(6, 10).Border(1, t.Border).Children(func() {
-				ui.Text(c, label[a.cfg.VerifyMode])
-			})
-			sel.Popup(func(panel ui.Element) {
-				panel.Padding(4).Background(t.Surface).Border(1, t.Border)
-				for _, mode := range []string{"three", "tree"} {
-					item := sel.Item(mode).Padding(6, 12)
-					if item.Highlighted() {
-						item.Background(t.Accent)
-					}
-					item.Children(func() { ui.Text(c, label[mode]) })
+		ui.Column(c).Width(560).Children(func() {
+			// 标题 + 关闭
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(0, 0, 12, 0).Children(func() {
+				ui.Icon(c, icons.Gear).Size(16, 16).TextColor(t.TextMuted)
+				ui.Text(c, "设置").Bold().FontSize(15)
+				ui.Spacer(c)
+				if ui.Button(c.Key("settings-close"), "×").Clicked() {
+					a.showMCPSet = false
 				}
 			})
-		})
-		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				ui.Text(c, "文本预览大小上限 (MB)")
-				ui.Text(c, "空格预览文本/代码文件的最大体积，超过只提示不预览。").TextColor(t.TextMuted).Wrap()
-			})
-			ui.Spacer(c)
-			ui.TextInput(c, &a.previewMBText).Width(80)
-		})
-		ui.Text(c, "设置 — 扩展").Bold()
-		ui.Text(c, "AI").Bold().Padding(8, 0, 0, 0)
-		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				ui.Row(c).Gap(6).Children(func() {
-					ui.Text(c, "通过 MCP 连接的代理")
-					b := ui.Text(c, "?").TextColor(t.TextMuted)
-					ui.TooltipBase(c, b, func(tip ui.Element) {
-						tip.Children(func() {
-							ui.Text(c, "允许本机上的 AI 代理（如 Claude、Cursor）通过 MCP 访问你的网盘文件。").Wrap()
-							ui.Text(c, "仅监听 127.0.0.1，并使用每次启动重新生成的会话令牌。").Wrap()
+			ui.Scroll(c).MaxHeight(460).Children(func() {
+				ui.Column(c).Fill().Gap(2).Children(func() {
+					a.settingsSection(c, "文件")
+					a.settingsRow(c, "启动时打开的本地目录", "留空打开主目录。下次启动生效，保存后立即切换。", func() {
+						ui.TextInput(c, &a.startDirText).Grow(1).Shrink(1).Placeholder(mustHome())
+						if ui.Button(c, "选择…").Clicked() {
+							a.pickStartDir()
+						}
+					})
+					a.settingsSection(c, "缓存")
+					a.settingsRow(c, "启动时自动校验范围", "下次启动生效。手动重建索引时始终整树拉取。", func() {
+						sel := ui.SelectBase(c, &a.cfg.VerifyMode)
+						label := map[string]string{"three": "根目录起三层", "tree": "整树一次拉取"}
+						sel.Trigger.Fill().Padding(6, 10).Radius(6).Background(t.Surface).Border(1, t.Border).
+							Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, label[a.cfg.VerifyMode]).SingleLine()
+								ui.Text(c, "▾").TextColor(t.TextMuted)
+							})
+						sel.Popup(func(panel ui.Element) {
+							panel.Padding(4).Background(t.Surface).Border(1, t.Border)
+							for _, mode := range []string{"three", "tree"} {
+								item := sel.Item(mode).Padding(6, 12)
+								if item.Highlighted() {
+									item.Background(t.Accent)
+								}
+								item.Children(func() { ui.Text(c, label[mode]) })
+							}
 						})
 					})
+					a.settingsRow(c, "文本预览大小上限 (MB)", "空格预览文本/代码文件的最大体积，超过只提示不预览。", func() {
+						ui.TextInput(c, &a.previewMBText).Width(80)
+					})
+					a.settingsSection(c, "扩展 · AI")
+					a.settingsRow(c, "通过 MCP 连接的代理", "开启后，AI 代理可以通过本地 MCP 接口浏览和传输文件。", func() {
+						ui.Switch(c, &a.cfg.MCPEnabled)
+					})
+					if a.cfg.MCPEnabled {
+						a.settingsRow(c, "端口", "MCP 服务监听的本地端口（仅 127.0.0.1）。", func() {
+							ui.TextInput(c, &a.mcpPortText).Width(120)
+						})
+					}
+					ui.Row(c).Gap(8).Justify(ui.End).Padding(12, 0, 0, 0).Children(func() {
+						if ui.Button(c, "取消").Clicked() {
+							a.showMCPSet = false
+						}
+						if ui.PrimaryButton(c, "保存").Clicked() {
+							a.saveMCPSettings()
+						}
+					})
 				})
-				ui.Text(c, "开启后，AI 代理可以通过本地 MCP 接口浏览和传输文件。").TextColor(t.TextMuted).Wrap()
 			})
-			ui.Switch(c, &a.cfg.MCPEnabled)
 		})
-		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
-			ui.Text(c, "端口")
-			tin := ui.TextInput(c, &a.mcpPortText).Grow(1)
-			_ = tin
-			ui.Spacer(c)
+	})
+}
+
+// settingsSection 设置对话框的分区标题：小号加粗 + 下分隔线。
+func (a *App) settingsSection(c *ui.Context, title string) {
+	t := c.Theme()
+	ui.Column(c).Gap(4).Padding(10, 0, 4, 0).Children(func() {
+		ui.Text(c, title).FontSize(12).Bold().TextColor(t.TextMuted)
+		ui.Box(c).Height(1).Fill().Background(t.Border)
+	})
+}
+
+// settingsRow 设置对话框的一行：左侧标题+说明，右侧控件（控件区约
+// 200 DIP，路径输入等长内容用 Shrink 自缩的走 Grow 覆盖）。
+func (a *App) settingsRow(c *ui.Context, title, desc string, control func()) {
+	t := c.Theme()
+	ui.Row(c).Gap(16).Padding(6, 0).AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Gap(4).Grow(1).Children(func() {
+			ui.Text(c, title)
+			ui.Text(c, desc).FontSize(11).TextColor(t.TextMuted).Wrap()
 		})
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "取消").Clicked() {
-				a.showMCPSet = false
-			}
-			if ui.PrimaryButton(c, "保存").Clicked() {
-				a.saveMCPSettings()
-			}
-		})
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(control)
 	})
 }
