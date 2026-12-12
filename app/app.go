@@ -690,7 +690,7 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 					ui.Text(c, a.fmtSize(e.Size))
 				}
 			case 2:
-				ui.Text(c, e.ModTime.Format("2006-01-02 15:04"))
+				ui.Text(c, e.ModTime.Format("2006-01-02 15:04")).SingleLine()
 			}
 		})
 		a.rowContextMenu(cell, p, e)
