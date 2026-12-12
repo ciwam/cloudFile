@@ -60,8 +60,10 @@ do_run() {
   NEED_CLEAN_DEV=1
 
   echo "==> mygo dev（编译后直接打开窗口，退出应用或 Ctrl+C 结束）"
+  # -sign 指定稳定的自签证书：ad-hoc 签名每次构建都变，Keychain 的
+  # "始终允许"授权会随之失效，每次都要重新输密码
   local rc=0
-  go tool mygo dev || rc=$?
+  go tool mygo dev -sign "cloudFile Dev" || rc=$?
 
   echo "==> 运行结束，清理缓存与 dev 构建产物"
   clean_go_cache
