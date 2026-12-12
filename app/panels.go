@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -115,6 +116,7 @@ func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
 		ui.Text(c, stateText).TextColor(stateColor).FontSize(11).SingleLine()
 		if tk.State == transfer.StateRunning || tk.State == transfer.StatePending {
 			if ui.Button(c.Key(fmt.Sprintf("cancel-%d", tk.ID)), "取消").Clicked() {
+				logf("[队列] 用户取消 #%d %s", tk.ID, tk.Remote)
 				a.tq.Cancel(tk.ID)
 			}
 		}
@@ -267,6 +269,7 @@ func (a *App) indexPanel(c *ui.Context) {
 					ui.Text(c, "正在停止…").TextColor(t.TextMuted)
 				}
 			} else if ui.PrimaryButton(c.Key("index-rebuild"), "重建索引").Clicked() {
+				logf("[索引] 用户手动重建索引")
 				a.startIndexJob(false)
 			}
 			if ui.Button(c.Key("index-close"), "×").Clicked() {
@@ -292,6 +295,54 @@ func (a *App) indexPanel(c *ui.Context) {
 			} else if a.idxErr == "" {
 				ui.Text(c, "索引用于加速云端目录浏览与搜索，不影响云端数据。").TextColor(t.TextMuted).Wrap()
 			}
+		})
+	})
+}
+
+// logPanel 底部日志面板：logf 写入的运行日志（环形缓冲，最新在底部，
+// 自动滚到末尾）。用于排查问题时不依赖终端。
+func (a *App) logPanel(c *ui.Context) {
+	t := c.Theme()
+	a.mu.Lock()
+	lines := make([]string, len(a.logLines))
+	copy(lines, a.logLines)
+	full := a.logFull
+	a.mu.Unlock()
+
+	ui.Column(c).Grow(1).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
+		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "日志").Bold()
+			if full {
+				ui.Textf(c, "最近 %d 条", logMaxLines).TextColor(t.TextMuted)
+			} else {
+				ui.Textf(c, "%d 条", len(lines)).TextColor(t.TextMuted)
+			}
+			ui.Spacer(c)
+			if len(lines) > 0 && ui.Button(c.Key("log-copy"), "复制全部").Clicked() {
+				c.WriteClipboard(strings.Join(lines, "\n"))
+			}
+			if len(lines) > 0 && ui.Button(c.Key("log-clear"), "清空").Clicked() {
+				a.mu.Lock()
+				a.logLines = nil
+				a.logFull = false
+				a.mu.Unlock()
+			}
+			if ui.Button(c.Key("log-close"), "×").Clicked() {
+				a.showTrans = false
+			}
+		})
+		if len(lines) == 0 {
+			ui.Column(c).Grow(1).Fill().Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "暂无日志").TextColor(t.TextMuted)
+			})
+			return
+		}
+		ui.Scroll(c).Grow(1).Fill().Padding(0, 8, 8, 8).Children(func() {
+			ui.Column(c).Fill().Children(func() {
+				for _, line := range lines {
+					ui.Text(c, line).FontSize(11).SingleLine()
+				}
+			})
 		})
 	})
 }

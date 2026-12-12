@@ -159,10 +159,13 @@ func (a *App) forceRefreshCloud(dir string) {
 		vdir = ""
 	}
 	go func() {
+		start := time.Now()
 		cloud, err := a.fs.List(context.Background(), dir)
 		if err != nil {
+			logf("[刷新] 云端 %s 失败: %v", dir, err)
 			return // 拉取失败保留缓存，静默降级
 		}
+		logf("[刷新] 云端 %s %d 项 耗时=%s", dir, len(cloud), time.Since(start).Round(time.Millisecond))
 		a.win.Update(func() {
 			if a.cloud.cwd != dir {
 				return
@@ -343,7 +346,9 @@ func (a *App) navigatePane(p *pane, dir string) {
 	// win.Update 会把赋值排到下一帧，refreshPane 的 snapshotCwd 就读到
 	// 旧目录，加载结果与已更新的 cwd 不符而被丢弃——表现为"进了目录
 	// 但列表不刷新"
+	from := p.cwd
 	p.cwd = dir
+	logf("[导航] %s %s → %s", p.side, from, dir)
 	p.query = ""
 	p.selected, p.selPath = -1, ""
 	p.chosen.Clear()
@@ -375,12 +380,14 @@ func (a *App) navigatePane(p *pane, dir string) {
 func (a *App) searchPane(p *pane) {
 	q := p.query
 	go func() {
+		start := time.Now()
 		var hits []vfs.Info
 		if p.side == "cloud" {
 			hits, _ = a.store.Search(context.Background(), q)
 		} else {
 			hits = searchLocal(localPath(p.cwd), q)
 		}
+		logf("[搜索] %s %q 命中 %d 项 耗时=%s", p.side, q, len(hits), time.Since(start).Round(time.Millisecond))
 		a.win.Update(func() {
 			if p.query == q {
 				p.results = hits

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -67,7 +68,9 @@ type App struct {
 	dirSizes map[string]int64
 	dirMu    sync.Mutex
 
-	panelKind    int             // 底部面板：0=进度 1=记录 2=索引
+	panelKind    int             // 底部面板：0=进度 1=记录 2=索引 3=日志
+	logLines     []string        // 应用日志环形缓冲（logf 写入，上限 logMaxLines）
+	logFull      bool            // 缓冲曾满（日志面板显示"已截断"）
 	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
 
 	// MCP 服务端（扩展 → AI）
@@ -98,6 +101,9 @@ type App struct {
 	mu sync.Mutex
 }
 
+// logMaxLines 日志面板保留的行数上限（环形截断，最旧的丢）。
+const logMaxLines = 500
+
 // 云端列表抖动窗口：状态持续超过该时长才视为真实变化。删除方向短一些——
 // 已删文件的残留早清掉早好（期间重进目录会看到不存在的文件）；新增方向
 
@@ -110,6 +116,17 @@ func New(fs vfs.FS, store *cache.Store) *App {
 
 func Run(fs vfs.FS, store *cache.Store) error {
 	a := New(fs, store)
+	activeApp.Store(a)
+	transfer.Logf = logf // 队列层日志统一走应用的 logf（stderr+面板+文件）
+	openLogFile()
+	defer func() {
+		logMu.Lock()
+		if logFile != nil {
+			logFile.Close()
+			logFile = nil
+		}
+		logMu.Unlock()
+	}()
 	cfg, err := config.Load()
 	if err != nil {
 		logf("配置加载失败（用默认值）: %v", err)
@@ -178,8 +195,74 @@ func (a *App) wireTransferCallbacks() {
 	})
 }
 
+// 当前 App 实例：logf 是包级函数（调用点遍布各文件），日志同时写
+// stderr、实例的环形缓冲（日志面板显示）与日志文件（打包版无终端，
+// 靠文件留存供分析）。Run 前调用只落 stderr。
+var activeApp atomic.Pointer[App]
+
+// logFile 应用日志文件句柄，按天分文件（app-2006-01-02.log）；logDay
+// 是当前文件对应的日期，跨天首次写入时轮换。打不开则跳过文件日志。
+var (
+	logFile *os.File
+	logDay  string
+	logMu   sync.Mutex
+)
+
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "[cloudFile] "+format+"\n", args...)
+	line := fmt.Sprintf(format, args...)
+	fmt.Fprintln(os.Stderr, "[cloudFile] "+line)
+	stamped := time.Now().Format("2006-01-02 15:04:05") + " " + line
+	logMu.Lock()
+	rotateLogFile(time.Now())
+	if logFile != nil {
+		fmt.Fprintln(logFile, stamped)
+	}
+	logMu.Unlock()
+	if a := activeApp.Load(); a != nil {
+		a.mu.Lock()
+		a.logLines = append(a.logLines, line)
+		if len(a.logLines) > logMaxLines {
+			a.logLines = a.logLines[len(a.logLines)-logMaxLines:]
+			a.logFull = true
+		}
+		a.mu.Unlock()
+	}
+}
+
+// openLogFile 首次打开应用日志文件（mygo PathLogs，macOS 为
+// ~/Library/Logs/<应用名>/）。文件名带日期，按天分文件。
+func openLogFile() {
+	logMu.Lock()
+	defer logMu.Unlock()
+	rotateLogFile(time.Now())
+}
+
+// rotateLogFile 跨天时关闭旧文件并打开当天的（须持 logMu）。
+// 超过 5MB 的当天文件轮转为 .1（保留一代），避免单日刷爆。
+func rotateLogFile(now time.Time) {
+	day := now.Format("2006-01-02")
+	if day == logDay {
+		return
+	}
+	if logFile != nil {
+		logFile.Close()
+		logFile = nil
+	}
+	dir, err := mygo.App.Path(mygo.PathLogs)
+	if err != nil {
+		logDay = day // 目录拿不到也置位，避免每次写入都重试
+		return
+	}
+	path := filepath.Join(dir, "app-"+day+".log")
+	if st, err := os.Stat(path); err == nil && st.Size() > 5<<20 {
+		_ = os.Rename(path, path+".1") // 旧轮转文件直接覆盖
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		logDay = day
+		return
+	}
+	logFile, logDay = f, day
 }
 
 // wireMCP 创建 MCP 服务端并按配置启动（扩展 → AI → 通过 MCP 连接的代理）。
@@ -219,6 +302,9 @@ func (a *App) saveMCPSettings() {
 	}
 	if err := a.cfg.Save(); err != nil {
 		logf("配置保存失败: %v", err)
+	} else {
+		logf("[设置] 已保存 启动目录=%q MCP=%v 端口=%d 预览上限=%dMB 校验范围=%s",
+			a.cfg.LocalStartDir, a.cfg.MCPEnabled, a.cfg.MCPPort, a.cfg.TextPreviewMB, a.cfg.VerifyMode)
 	}
 	a.showMCPSet = false
 	// 启动目录立即生效：目录存在才切，并清空选择回到顶部
@@ -238,6 +324,7 @@ func (a *App) pickStartDir() {
 		if err != nil || len(dirs) == 0 {
 			return
 		}
+		logf("[设置] 选择启动目录 %s", dirs[0])
 		win.Update(func() { a.startDirText = dirs[0] })
 	}()
 }
@@ -284,12 +371,15 @@ func (a *App) startupCloudSync() {
 			a.win.Update(func() {
 				if missing {
 					a.idxNotice = "云端不可达，校验未完成"
+					logf("[校验] 云端不可达，三层校验未完成")
 					return
 				}
 				a.idxNotice = fmt.Sprintf("校验完成：新增 %d 项、移除 %d 项", adds, dels)
+				logf("[校验] 三层校验完成: +%d -%d", adds, dels)
 			})
 		}()
 	} else {
+		logf("[索引] 启动整树校验")
 		a.startIndexJob(true) // 整树校验：同一套拉取，只是不先清空
 	}
 }
@@ -344,16 +434,20 @@ func (a *App) idxJobDone(verifyOnly bool, err error) {
 	if err != nil {
 		if ctxErr := context.Canceled; err == ctxErr || strings.Contains(err.Error(), "context canceled") {
 			a.idxNotice = "已停止"
+			logf("[索引] 已停止（已处理 %d 项）", a.idxDone)
 		} else {
 			a.idxErr = err.Error()
 			a.idxNotice = ""
+			logf("[索引] 失败: %v", err)
 		}
 		return
 	}
 	if verifyOnly {
 		a.idxNotice = fmt.Sprintf("整树校验完成，共 %d 项", a.idxTotal)
+		logf("[索引] 整树校验完成 共 %d 项", a.idxTotal)
 	} else {
 		a.idxNotice = fmt.Sprintf("索引完成，共 %d 项", a.idxTotal)
+		logf("[索引] 索引完成 共 %d 项", a.idxTotal)
 	}
 	// 当前在云端某目录则刷新视图（SyncAll 用差量，当前目录大概率有变化）
 	if a.cloud.cwd == "." {
@@ -368,6 +462,7 @@ func (a *App) idxJobDone(verifyOnly bool, err error) {
 // stopIndexJob 用户点击"停止"。
 func (a *App) stopIndexJob() {
 	if a.idxCancel != nil {
+		logf("[索引] 用户请求停止（已处理 %d 项）", a.idxDone)
 		a.idxNeedStop = true
 		a.idxCancel()
 	}
@@ -386,7 +481,10 @@ func (a *App) verifyTree(ctx context.Context, root string, depth int) (adds, del
 		j := jobs[0]
 		jobs = jobs[1:]
 		add, del, err := a.verifyDirOnce(ctx, j.dir)
-		logf("[校验] %s: +%d -%d err=%v", j.dir, add, del, err)
+		// 只记有变化的层：启动校验逐层打全 0 日志是纯噪声，汇总行见 idxJobDone
+		if add != 0 || del != 0 || err != nil {
+			logf("[校验] %s: +%d -%d err=%v", j.dir, add, del, err)
+		}
 		if err != nil {
 			return adds, dels, true
 		}
@@ -495,6 +593,8 @@ func (a *App) view(c *ui.Context) {
 					a.historyPanel(c)
 				case 2:
 					a.indexPanel(c)
+				case 3:
+					a.logPanel(c)
 				default:
 					a.transferPanel(c)
 				}
@@ -610,6 +710,14 @@ func (a *App) toolbar(c *ui.Context) {
 				a.showTrans = false
 			} else {
 				a.panelKind = 2
+				a.showTrans = true
+			}
+		}
+		if ui.Button(c.Key("log-toggle"), "日志").Clicked() {
+			if a.showTrans && a.panelKind == 3 {
+				a.showTrans = false
+			} else {
+				a.panelKind = 3
 				a.showTrans = true
 			}
 		}
@@ -785,6 +893,7 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 	} else if state.Sort.Column != p.sortCol || state.Sort.Descending != p.sortDesc {
 		p.sortCol = state.Sort.Column
 		p.sortDesc = state.Sort.Descending
+		logf("[排序] %s %s 倒序=%v", p.side, p.sortCol, p.sortDesc)
 		a.saveSortState(p)
 		// 排序变化后滚回顶部：排序后的第一行在顶部，视口停在原处会让用户
 		// 以为"展示的是最下面的"

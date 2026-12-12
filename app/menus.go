@@ -179,26 +179,24 @@ func entryNames(es []vfs.Info) []string {
 
 // blankMenuItems 右键空白处（未选中任何行）的菜单：按当前目录操作。
 func (a *App) blankMenuItems(m *ui.Menu, p *pane) {
+	// 与行菜单同款留痕：空白菜单此前无任何点击记录
+	item := func(label string, fn func()) {
+		if m.Item(label).Chosen() {
+			logf("[menu] chosen %q blank %s cwd=%s", label, p.side, p.cwd)
+			fn()
+		}
+	}
 	if p.side == "local" {
-		if m.Item("上传文件到云端").Icon(icons.MenuUpload).Chosen() {
-			a.pickAndUpload(false, false)
-		}
-		if m.Item("上传文件夹到云端").Icon(icons.MenuFolder).Chosen() {
-			a.pickAndUpload(true, false)
-		}
-		if m.Item("上传并删本地…").Icon(icons.MenuUpload).Chosen() {
-			a.pickAndUpload(false, true)
-		}
+		item("上传文件到云端", func() { a.pickAndUpload(false, false) })
+		item("上传文件夹到云端", func() { a.pickAndUpload(true, false) })
+		item("上传并删本地…", func() { a.pickAndUpload(false, true) })
 	} else {
-		if m.Item("新建文件夹").Icon(icons.MenuFolderPlus).Chosen() {
-			a.win.Update(func() { a.newDir, a.newDirName = true, "" })
-		}
-		if m.Item("上传文件到当前目录").Icon(icons.MenuUpload).Chosen() {
-			a.pickAndUpload(false, false)
-		}
+		item("新建文件夹", func() { a.win.Update(func() { a.newDir, a.newDirName = true, "" }) })
+		item("上传文件到当前目录", func() { a.pickAndUpload(false, false) })
 	}
 	m.Separator()
 	if m.Item("刷新").Icon(icons.MenuRefresh).Chosen() {
+		logf("[menu] chosen %q blank %s cwd=%s", "刷新", p.side, p.cwd)
 		a.refreshPane(p)
 		if p.side == "cloud" {
 			// 同上：手动刷新强制以云端为准
@@ -214,6 +212,7 @@ func (a *App) trashLocalEntry(e vfs.Info) {
 			logf("移到废纸篓失败 %s: %v", e.Path, err)
 			return
 		}
+		logf("[废纸篓] %s", e.Path)
 		a.win.Update(func() { a.refreshPane(a.local) })
 	}()
 }
@@ -225,6 +224,7 @@ func (a *App) deleteCloudEntry(e vfs.Info) {
 			logf("删除失败 %s: %v", e.Path, err)
 			return
 		}
+		logf("[删除云端] %s 目录=%v", e.Path, e.IsDir)
 		_ = a.store.Delete(context.Background(), e.Path)
 		a.win.Update(func() { a.refreshPane(a.cloud) })
 	}()
@@ -255,6 +255,7 @@ func (a *App) applyRename() {
 			logf("重命名失败 %s → %s: %v", old, target, err)
 			return
 		}
+		logf("[重命名] %s → %s", old, target)
 		_ = a.store.Rename(context.Background(), old, target)
 		a.win.Update(func() { a.refreshPane(a.cloud) })
 	}()

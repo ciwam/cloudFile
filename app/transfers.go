@@ -18,6 +18,7 @@ import (
 )
 
 func (a *App) uploadLocalPaths(paths []string) {
+	logf("[拖放] 上传 %d 项 → %s", len(paths), a.cloud.cwd)
 	base := a.cloud.cwd
 	for _, p := range paths {
 		a.uploadPath(p, base, false)
@@ -29,6 +30,7 @@ func (a *App) uploadLocalPaths(paths []string) {
 // downloadToPane 把云端路径下载到本地栏当前目录。
 func (a *App) downloadToPane(remotePaths []string) {
 	destBase := localPath(a.local.cwd)
+	logf("[拖放] 下载 %d 项 → %s", len(remotePaths), destBase)
 	for _, remote := range remotePaths {
 		var info *vfs.Info
 		for i := range a.cloud.entries {
@@ -63,13 +65,16 @@ func (a *App) openRemoteFile(e vfs.Info) {
 	key := filecache.Key(e)
 	ext := filepath.Ext(e.Name)
 	go func() {
+		start := time.Now()
 		if filecache.Has(key, ext) {
 			filecache.Touch(key, ext)
+			logf("[打开] 云端 %s size=%d 缓存命中", e.Path, e.Size)
 			a.openLocalPath(filecache.Path(key, ext))
 			return
 		}
 		local, err := temp.Prepare(e.Size)
 		if err != nil {
+			logf("[打开] 云端 %s 失败: 临时空间 %v", e.Path, err)
 			win.Update(func() { a.cloud.loadErr = "无法打开: " + err.Error() })
 			return
 		}
@@ -77,9 +82,11 @@ func (a *App) openRemoteFile(e vfs.Info) {
 		tk, ok := <-a.tq.Done(t.ID)
 		if !ok || tk.State != transfer.StateDone {
 			os.Remove(local)
+			logf("[打开] 云端 %s 失败: 下载未完成", e.Path)
 			win.Update(func() { a.cloud.loadErr = "下载失败: " + e.Name })
 			return
 		}
+		logf("[打开] 云端 %s size=%d 经下载 耗时=%s", e.Path, e.Size, time.Since(start).Round(time.Millisecond))
 		// 入内容缓存（改名/复制），打开与预览共用；失败则直接开临时文件
 		path, ferr := filecache.Finalize(key, ext, local)
 		if ferr != nil {
@@ -91,6 +98,7 @@ func (a *App) openRemoteFile(e vfs.Info) {
 
 // openLocalPath 用系统默认应用打开本地文件。
 func (a *App) openLocalPath(path string) {
+	logf("[打开] 本地 %s", path)
 	mygo.Shell.OpenPath(path)
 }
 
@@ -114,10 +122,12 @@ func (a *App) createDir() {
 		err := a.fs.MkdirAll(context.Background(), target)
 		a.win.Update(func() {
 			if err == nil {
+				logf("[新建文件夹] %s", target)
 				// 写穿缓存
 				_ = a.store.Put(context.Background(), vfs.Info{Path: target, Name: name, IsDir: true, ModTime: time.Now()})
 				a.refreshPane(a.cloud)
 			} else {
+				logf("[新建文件夹] %s 失败: %v", target, err)
 				a.cloud.loadErr = "创建失败: " + err.Error()
 			}
 		})
@@ -137,8 +147,10 @@ func (a *App) pickAndUpload(dir bool, deleteAfter bool) {
 			Multiple:  !dir,
 		})
 		if err != nil || len(paths) == 0 {
+			logf("[选择上传] 取消（模式 dir=%v）", dir)
 			return
 		}
+		logf("[选择上传] 选中 %d 项 dir=%v 删本地=%v", len(paths), dir, deleteAfter)
 		win.Update(func() {
 			base := a.cloud.cwd
 			if deleteAfter {
@@ -166,6 +178,7 @@ func (a *App) confirmDeleteAfterUpload() {
 	base := a.cloud.cwd
 	batch := a.tq.NextBatchID()
 	pending := append([]string{}, a.pendingUploadPaths...)
+	logf("[上传并删本地] 确认 batch=%d %d 项 → %s", batch, len(pending), base)
 	for _, p := range pending {
 		a.uploadPathBatch(p, base, batch, true) // 此路径即"上传并删本地"确认后的批量上传
 	}
@@ -177,13 +190,16 @@ func (a *App) confirmDeleteAfterUpload() {
 // 云端栏，并等本地副本（队列异步移入废纸篓）从磁盘消失后刷新本地栏——
 // 否则刷新时文件还在，界面显示旧状态。确认对话框与行菜单两条路径共用。
 func (a *App) uploadAndDeleteAwait(batch int, localPaths []string) {
+	start := time.Now()
 	a.tq.SetBatchCompletion(batch, func(failed int) {
 		if failed > 0 {
+			logf("[上传并删本地] batch=%d 有 %d 个失败，本地已全部保留 耗时=%s", batch, failed, time.Since(start).Round(time.Millisecond))
 			a.win.Update(func() {
 				a.cloud.loadErr = fmt.Sprintf("上传批次有 %d 个失败，本地文件已全部保留", failed)
 			})
 			return
 		}
+		logf("[上传并删本地] batch=%d 全部成功，等待本地副本入废纸篓 耗时=%s", batch, time.Since(start).Round(time.Millisecond))
 		a.win.Update(func() { a.refreshPane(a.cloud) })
 		win := a.win
 		go func() {
@@ -216,6 +232,8 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 	del := deleteAfter
 	info, err := os.Stat(localPath)
 	if err != nil {
+		// 入队前静默失败会让批次永远等不齐，必须有痕
+		logf("[上传] 入队失败 %s: %v", localPath, err)
 		return
 	}
 	name := filepath.Base(localPath)
@@ -240,6 +258,7 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 func (a *App) downloadTree(remote, destDir string) {
 	items, err := a.fs.List(context.Background(), remote)
 	if err != nil {
+		logf("[下载树] %s 列目录失败: %v", remote, err)
 		return
 	}
 	_ = os.MkdirAll(destDir, 0o755)
@@ -264,8 +283,10 @@ func (a *App) startMigrate(delRemote bool) {
 	go func() {
 		dests, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择下载位置", Directory: true})
 		if err != nil || len(dests) == 0 {
+			logf("[下载] 取消选择位置（%d 项未下载）", len(remotes))
 			return
 		}
+		logf("[下载] 开始 %d 项 → %s 删云端=%v", len(remotes), dests[0], delRemote)
 		win.Update(func() {
 			for _, remote := range remotes {
 				a.downloadTree(remote, filepath.Join(dests[0], filepath.Base(remote)))
@@ -278,9 +299,12 @@ func (a *App) startMigrate(delRemote bool) {
 				for time.Now().Before(deadline) {
 					if a.tq.ActiveCount() == 0 {
 						for _, remote := range remotes {
-							_ = a.fs.Delete(context.Background(), remote)
+							if derr := a.fs.Delete(context.Background(), remote); derr != nil {
+								logf("[回迁] 删云端失败 %s: %v", remote, derr)
+							}
 							_ = a.store.Delete(context.Background(), remote)
 						}
+						logf("[回迁] 已删除 %d 个云端副本", len(remotes))
 						win.Update(func() {
 							a.refreshPane(a.cloud)
 						})

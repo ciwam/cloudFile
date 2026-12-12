@@ -61,6 +61,8 @@ type previewState struct {
 	// Markdown 用渲染视图；纯文本用等长文字
 	isMarkdown bool
 
+	openedAt time.Time // 打开时刻（关闭日志算停留时长）
+
 	// 文件夹详情
 	dirInfo *previewDirInfo
 }
@@ -145,7 +147,9 @@ func (a *App) togglePreview() {
 		name:       e.Name,
 		kind:       kind,
 		isMarkdown: isMD,
+		openedAt:   time.Now(),
 	}
+	logf("[预览] 打开 %s %s kind=%v size=%d", p.side, e.Path, kind, e.Size)
 	if e.IsDir {
 		// 文件夹：显示详情卡片（子项统计），后台统计不阻塞
 		a.preview.kind = previewUnknown
@@ -167,6 +171,7 @@ func (a *App) togglePreview() {
 		// 缓存命中直接读，否则经传输队列下载入缓存
 		key := filecache.Key(e)
 		if filecache.Has(key, filepath.Ext(e.Name)) {
+			logf("[预览] 缓存命中 %s", e.Path)
 			filecache.Touch(key, filepath.Ext(e.Name))
 			a.previewLoadLocal(filecache.Path(key, filepath.Ext(e.Name)))
 		} else {
@@ -181,6 +186,9 @@ func (a *App) togglePreview() {
 
 // closePreview 关闭并释放预览状态。
 func (a *App) closePreview() {
+	if a.preview.open && !a.preview.openedAt.IsZero() {
+		logf("[预览] 关闭 %s 停留 %s", a.preview.path, time.Since(a.preview.openedAt).Round(time.Millisecond))
+	}
 	a.preview.open = false
 	a.preview.img = nil
 	a.preview.text = ""
@@ -404,8 +412,10 @@ func (a *App) previewAsyncDownload(e vfs.Info, key string) {
 	seq := a.previewSeq
 	ext := filepath.Ext(e.Name)
 	go func() {
+		start := time.Now()
 		local, err := temp.Prepare(e.Size)
 		if err != nil {
+			logf("[预览] 下载失败 %s: 临时空间 %v", e.Path, err)
 			win.Update(func() {
 				if seq == a.previewSeq && a.preview.open {
 					a.preview.loading = false
@@ -418,6 +428,7 @@ func (a *App) previewAsyncDownload(e vfs.Info, key string) {
 		tk, ok := <-a.tq.Done(t.ID)
 		if !ok || tk.State != transfer.StateDone {
 			os.Remove(local)
+			logf("[预览] 下载失败 %s state=%v", e.Path, tk.State)
 			win.Update(func() {
 				if seq == a.previewSeq && a.preview.open {
 					a.preview.loading = false
@@ -426,6 +437,7 @@ func (a *App) previewAsyncDownload(e vfs.Info, key string) {
 			})
 			return
 		}
+		logf("[预览] 下载完成 %s size=%d 耗时=%s", e.Path, e.Size, time.Since(start).Round(time.Millisecond))
 		// 入内容缓存（改名/复制），后续预览与打开命中
 		cached, ferr := filecache.Finalize(key, ext, local)
 		if ferr != nil {

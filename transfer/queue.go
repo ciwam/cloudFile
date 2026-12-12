@@ -14,6 +14,16 @@ import (
 	"github.com/wangs/cloudFile/vfs"
 )
 
+// Logf 包级日志钩子，app 层在启动时注入（避免 transfer 反向依赖 app）。
+// 未注入时不打日志。
+var Logf func(format string, args ...any)
+
+func logf(format string, args ...any) {
+	if Logf != nil {
+		Logf(format, args...)
+	}
+}
+
 // State 任务状态。
 type State string
 
@@ -73,6 +83,15 @@ func (q *Queue) SetOnTaskDone(fn func(Task)) {
 // taskDone 任务到终态时由 runUpload/runDownload 的状态设置路径调用：
 // 投递快照给 Done 的订阅者并触发 onTaskDone 回调（锁外）。
 func (q *Queue) taskDone(t *Task) {
+	switch t.State {
+	case StateDone:
+		cost := time.Since(t.StartedAt).Round(time.Millisecond)
+		logf("[队列] 完成 #%d %s %s size=%d 耗时=%s", t.ID, t.Kind, t.Remote, t.Size, cost)
+	case StateFailed:
+		logf("[队列] 失败 #%d %s %s err=%s", t.ID, t.Kind, t.Remote, t.Err)
+	case StateCanceled:
+		logf("[队列] 取消 #%d %s %s", t.ID, t.Kind, t.Remote)
+	}
 	q.mu.Lock()
 	fn := q.onTaskDone
 	var snapshot Task
@@ -178,6 +197,7 @@ func (q *Queue) EnqueueUploadBatch(local, remote string, size int64, conflict vf
 		q.batchSeen[batch]++
 	}
 	q.mu.Unlock()
+	logf("[队列] 入队上传 #%d %s → %s size=%d batch=%d 删本地=%v", t.ID, local, remote, size, batch, deleteAfter)
 
 	go func() {
 		q.runUpload(t, conflict)
@@ -285,6 +305,7 @@ func (q *Queue) EnqueueDownload(remote, local string, size int64) *Task {
 	t := &Task{ID: q.nextID, Kind: "download", Remote: remote, Local: local, Size: size, State: StatePending}
 	q.tasks = append(q.tasks, t)
 	q.mu.Unlock()
+	logf("[队列] 入队下载 #%d %s → %s size=%d", t.ID, remote, local, size)
 
 	go q.runDownload(t)
 	q.notify()
