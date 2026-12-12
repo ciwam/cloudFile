@@ -491,10 +491,11 @@ func (a *App) view(c *ui.Context) {
 		ui.Row(c).Grow(1).Children(func() {
 			a.paneView(c, a.local, "本地文件", "💾")
 			a.paneView(c, a.cloud, "123 网盘", "☁️")
-			if a.showTrans {
-				a.transferPanel(c)
-			}
 		})
+		// 传输进度停靠在窗口底部，工具栏"传输"按钮切换显示/隐藏
+		if a.showTrans {
+			a.transferPanel(c)
+		}
 	})
 	a.dialogs(c)
 }
@@ -703,8 +704,8 @@ func (a *App) fmtSize(n int64) string {
 	}
 }
 
-// transferPanel 右侧传输队列面板：活跃任务置顶，每项含状态图标、
-// 进度条、百分比/速度/剩余时间。
+// transferPanel 底部停靠的传输队列面板：横向排开任务，活跃在前，
+// 每项含状态图标、进度条、百分比/速度。
 func (a *App) transferPanel(c *ui.Context) {
 	t := c.Theme()
 	tasks := a.tq.Tasks()
@@ -727,9 +728,9 @@ func (a *App) transferPanel(c *ui.Context) {
 	copy(sorted, tasks)
 	sort.SliceStable(sorted, func(i, j int) bool { return rank(sorted[i]) < rank(sorted[j]) })
 
-	ui.Column(c).Width(300).Border(1, t.Border).Background(t.Background).Children(func() {
+	ui.Column(c).Height(180).Border(1, t.Border).Background(t.Background).Children(func() {
 		// 标题栏
-		ui.Row(c).Padding(10, 14).Gap(6).Children(func() {
+		ui.Row(c).Padding(8, 14).Gap(6).Children(func() {
 			if active > 0 {
 				ui.Spinner(c)
 			}
@@ -740,36 +741,34 @@ func (a *App) transferPanel(c *ui.Context) {
 				ui.Text(c, "全部完成").TextColor(t.Success)
 			}
 			ui.Spacer(c)
+			if ui.Button(c.Key("clear"), "清除已完成").Clicked() {
+				a.tq.ClearFinished()
+			}
 			if ui.Button(c.Key("trans-close"), "×").Clicked() {
 				a.showTrans = false
 			}
 		})
 		if len(sorted) == 0 {
-			ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Padding(24).Children(func() {
+			ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "暂无传输任务").TextColor(t.TextMuted)
 			})
 		} else {
-			ui.List(c, nil, len(sorted), func(i int) {
-				a.transferRow(c, sorted[i])
-			}).Grow(1)
+			ui.Row(c).Grow(1).Padding(0, 8, 8, 8).Gap(8).Children(func() {
+				for i := range sorted {
+					a.transferCard(c, sorted[i])
+				}
+			})
 		}
-		// 底部操作
-		ui.Row(c).Padding(8, 14).Gap(8).Border(1, t.Border).Children(func() {
-			ui.Spacer(c)
-			if ui.Button(c.Key("clear"), "清除已完成").Clicked() {
-				a.tq.ClearFinished()
-			}
-		})
 	})
 }
 
-// transferRow 单个传输任务行。
-func (a *App) transferRow(c *ui.Context, tk transfer.Task) {
+// transferCard 底部面板里的单个传输任务卡片（横向排列）。
+func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
 	t := c.Theme()
 	stateText, stateColor := a.transState(tk, t)
-	ui.Column(c).Padding(8, 14).Gap(4).Border(0, t.Border).Children(func() {
-		// 第一行：状态图标 + 文件名 + 状态
-		ui.Row(c).Gap(8).Children(func() {
+	ui.Column(c).Width(220).Padding(8, 10).Gap(4).Border(1, t.Border).Background(t.Surface).Children(func() {
+		// 第一行：状态图标 + 文件名
+		ui.Row(c).Gap(6).Children(func() {
 			icon, iconColor := "⬆", t.Accent
 			switch {
 			case tk.Kind == "download":
@@ -783,9 +782,8 @@ func (a *App) transferRow(c *ui.Context, tk transfer.Task) {
 			}
 			ui.Text(c, icon).TextColor(iconColor)
 			ui.Text(c, filepath.Base(tk.Remote)).Grow(1).SingleLine()
-			ui.Text(c, stateText).TextColor(stateColor).SingleLine()
 		})
-		// 第二行：进度（进行中）或错误信息（失败）
+		// 中间：进度（进行中）或错误信息（失败）
 		switch tk.State {
 		case transfer.StateRunning, transfer.StateVerifying:
 			if tk.Size > 0 {
@@ -808,15 +806,19 @@ func (a *App) transferRow(c *ui.Context, tk transfer.Task) {
 			if tk.Err != "" {
 				ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Wrap()
 			}
+		default:
+			ui.Spacer(c)
 		}
-		// 第三行：取消按钮（仅活跃任务）
-		if tk.State == transfer.StateRunning || tk.State == transfer.StatePending {
-			ui.Row(c).Justify(ui.End).Children(func() {
+		// 底行：状态 + 取消按钮
+		ui.Row(c).Gap(8).Children(func() {
+			ui.Text(c, stateText).TextColor(stateColor).FontSize(11).SingleLine()
+			ui.Spacer(c)
+			if tk.State == transfer.StateRunning || tk.State == transfer.StatePending {
 				if ui.Button(c.Key(fmt.Sprintf("cancel-%d", tk.ID)), "取消").Clicked() {
 					a.tq.Cancel(tk.ID)
 				}
-			})
-		}
+			}
+		})
 	})
 }
 
