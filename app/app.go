@@ -565,10 +565,7 @@ func (a *App) paneView(c *ui.Context, p *pane, title, icon string) {
 				if ui.Button(c.Key("uploaddel"), "上传并删本地").Clicked() {
 					a.pickAndUpload(false, true)
 				}
-				if ui.Button(c.Key("dl"), "下载").Clicked() {
-					a.downloadSelected()
-				}
-				if ui.Button(c.Key("migrate"), "回迁").Clicked() {
+				if ui.Button(c.Key("migrate"), "下载").Clicked() {
 					if p.selPath != "" {
 						a.migratePath = p.selPath
 						a.win.Update(func() { a.confirmMigrate = true })
@@ -764,13 +761,7 @@ func (a *App) cloudMenuItems(m *ui.Menu, e vfs.Info) {
 			fn()
 		}
 	}
-	if !e.IsDir {
-		item("下载", func() {
-			a.downloadToPane([]string{e.Path})
-			a.showTrans = true
-		})
-	}
-	item("回迁…", func() {
+	item("下载", func() {
 		a.migratePath = e.Path
 		a.confirmMigrate = true
 	})
@@ -1284,43 +1275,6 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 	a.tq.EnqueueUploadBatch(localPath, remote, info.Size(), vfs.ConflictRename, del, batch)
 }
 
-// downloadSelected 把选中的云端文件/文件夹下载到用户选择的位置。
-func (a *App) downloadSelected() {
-	remote := a.cloud.selPath
-	if remote == "" {
-		return
-	}
-	win := a.win
-	isDir := false
-	var size int64
-	for _, e := range a.cloud.entries {
-		if e.Path == remote {
-			isDir = e.IsDir
-			size = e.Size
-		}
-	}
-	go func() {
-		if isDir {
-			dests, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择下载位置", Directory: true})
-			if err != nil || len(dests) == 0 {
-				return
-			}
-			win.Update(func() { a.downloadTree(remote, dests[0]); a.showTrans = true })
-			return
-		}
-		dest, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: win, Title: "保存到", DefaultPath: filepath.Base(remote)})
-		if err != nil || dest == "" {
-			return
-		}
-		win.Update(func() {
-			a.tq.SetFS(a.fs)
-			a.tq.SetOnChange(func() { a.win.Invalidate() })
-			a.tq.EnqueueDownload(remote, dest, size)
-			a.showTrans = true
-		})
-	}()
-}
-
 // downloadTree 递归下载云端目录。
 func (a *App) downloadTree(remote, dest string) {
 	items, err := a.fs.List(context.Background(), remote)
@@ -1368,7 +1322,7 @@ func (a *App) startMigrate(delRemote bool) {
 	win := a.win
 	remote := a.migratePath
 	go func() {
-		dests, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择回迁位置", Directory: true})
+		dests, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择下载位置", Directory: true})
 		if err != nil || len(dests) == 0 {
 			return
 		}
@@ -1473,20 +1427,16 @@ func (a *App) dialogs(c *ui.Context) {
 			}
 		})
 	})
-	// 回迁（下载整个文件夹回本地并可选删云端副本）
+	// 下载（文件或整个文件夹回本地；删云端副本请手动操作）
 	ui.Modal(c, &a.confirmMigrate, func() {
-		ui.Text(c, "回迁到本地").Bold()
+		ui.Text(c, "下载到本地").Bold()
 		ui.Textf(c, "将把 %s 下载到所选位置。", a.migratePath).Wrap()
-		ui.Text(c, "下载并校验完成后，可选择删除云端副本腾出空间。").Wrap().TextColor(c.Theme().TextMuted)
+		ui.Text(c, "文件夹会递归下载整个目录树，下载并校验完成后可在云端栏手动删除副本。").Wrap().TextColor(c.Theme().TextMuted)
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			if ui.Button(c, "取消").Clicked() {
 				a.confirmMigrate = false
 			}
-			if ui.Button(c, "下载并删云端").Clicked() {
-				a.confirmMigrate = false
-				a.startMigrate(true)
-			}
-			if ui.PrimaryButton(c, "仅下载").Clicked() {
+			if ui.PrimaryButton(c, "下载").Clicked() {
 				a.confirmMigrate = false
 				a.startMigrate(false)
 			}
