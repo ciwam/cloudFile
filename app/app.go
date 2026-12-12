@@ -80,6 +80,7 @@ type App struct {
 
 	showInfo  bool // 文件详细信息对话框
 	infoEntry *vfs.Info
+	infoSide  string // infoEntry 来自哪一栏（"local"/"cloud"）
 
 	// 空格预览（QuickLook 风格）：选中文件按空格弹出，再按空格或 Esc 关闭
 	preview         previewState
@@ -1114,7 +1115,9 @@ func (a *App) toolbar(c *ui.Context) {
 			a.win.Update(func() { a.showMCPSet = true })
 		}
 		ui.Spacer(c)
-		ui.Textf(c, "本地 ⇄ 123 网盘").TextColor(c.Theme().TextMuted)
+		t := c.Theme()
+		ui.Icon(c, icons.Cloud).Size(14, 14).TextColor(t.TextMuted)
+		ui.Text(c, "本地 ⇄ 123 网盘").FontSize(12).TextColor(t.TextMuted)
 	})
 }
 
@@ -1161,6 +1164,7 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 		// 文件区
 		a.paneFiles(c, p)
 		// 状态行
+		ui.Box(c).FillWidth().Height(1).Background(t.Border)
 		ui.Row(c).Padding(6, 12).Gap(12).Shrink(0).Children(func() {
 			dir := p.cwd
 			if dir == "." {
@@ -1169,12 +1173,14 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 			if p.side == "local" {
 				dir = "/" + dir
 			}
+			ui.Icon(c, icons.Folder).Size(12, 12).TextColor(t.TextMuted)
 			ui.Text(c, dir).TextColor(t.TextMuted).SingleLine()
 			ui.Spacer(c)
 			if p.loadErr != "" {
+				ui.Icon(c, icons.X).Size(12, 12).TextColor(t.Danger)
 				ui.Text(c, p.loadErr).TextColor(t.Danger).SingleLine()
 			} else if p.query != "" {
-				ui.Textf(c, "搜索: %q, %d 项", p.query, len(p.results)).TextColor(t.TextMuted)
+				ui.Textf(c, "搜索 %q · %d 项", p.query, len(p.results)).TextColor(t.TextMuted)
 			} else {
 				ui.Textf(c, "%d 项", len(p.entries)).TextColor(t.TextMuted)
 			}
@@ -1516,7 +1522,8 @@ func (a *App) rowMenu(rp closurePane, m *ui.Menu) {
 	m.Separator()
 	item("显示简介", func() {
 		e := es[len(es)-1]
-		a.win.Update(func() { a.infoEntry = &e; a.showInfo = true })
+		side := "local"
+		a.win.Update(func() { a.infoEntry, a.infoSide = &e, side; a.showInfo = true })
 	}).Icon(icons.MenuInfo)
 }
 
@@ -1552,7 +1559,8 @@ func (a *App) cloudRowMenu(rp closurePane, m *ui.Menu) {
 	m.Separator()
 	item("详细信息", func() {
 		e := es[len(es)-1]
-		a.win.Update(func() { a.infoEntry = &e; a.showInfo = true })
+		side := "cloud"
+		a.win.Update(func() { a.infoEntry, a.infoSide = &e, side; a.showInfo = true })
 	}).Icon(icons.MenuInfo)
 }
 
@@ -1672,9 +1680,9 @@ func (a *App) applyRename() {
 // infoRow 详细信息对话框里的键值行。
 func (a *App) infoRow(c *ui.Context, key, val string) {
 	t := c.Theme()
-	ui.Row(c).Gap(12).Children(func() {
-		ui.Textf(c, "%s：", key).TextColor(t.TextMuted).SingleLine()
-		ui.Text(c, val).Grow(1).SingleLine()
+	ui.Row(c).Gap(12).Padding(3, 0).Children(func() {
+		ui.Text(c, key).TextColor(t.TextMuted).Width(72).Shrink(0).SingleLine()
+		ui.Text(c, val).Grow(1).SingleLine().Shrink(1)
 	})
 }
 
@@ -1945,6 +1953,34 @@ func (a *App) historyCard(c *ui.Context, tk transfer.Task) {
 		ui.Text(c, dir).FontSize(11).TextColor(t.TextMuted).SingleLine()
 		ui.Textf(c, "%s %s", stateText, when.Format("15:04")).FontSize(11).TextColor(stateColor).SingleLine()
 	})
+}
+
+// dialogTitle 对话框统一标题：15 号加粗，与内容留出间距。
+func (a *App) dialogTitle(c *ui.Context, title string) {
+	ui.Text(c, title).Bold().FontSize(15).Padding(0, 0, 8, 0)
+}
+
+// dialogActions 对话框统一的底部按钮行：左侧取消，右侧主操作。
+func (a *App) dialogActions(c *ui.Context, primary string, onPrimary, onCancel func()) {
+	ui.Row(c).Gap(8).Justify(ui.End).Padding(10, 0, 0, 0).Children(func() {
+		if ui.Button(c, "取消").Clicked() {
+			onCancel()
+		}
+		if ui.PrimaryButton(c, primary).Clicked() {
+			onPrimary()
+		}
+	})
+}
+
+// dirSizeOf 只读查询文件夹大小缓存（不触发后台统计），详细信息对话框用。
+func (a *App) dirSizeOf(side, path string) (int64, bool) {
+	a.dirMu.Lock()
+	defer a.dirMu.Unlock()
+	sz, ok := a.dirSizes[side+"/"+path]
+	if !ok || sz < 0 {
+		return 0, false
+	}
+	return sz, true
 }
 
 func searchPlaceholder(side string) string {
@@ -2348,58 +2384,48 @@ func (a *App) startMigrate(delRemote bool) {
 func (a *App) dialogs(c *ui.Context) {
 	// 新建文件夹（云端）
 	ui.Modal(c, &a.newDir, func() {
-		ui.Text(c, "新建文件夹").Bold()
-		if ui.TextInput(c, &a.newDirName).Placeholder("文件夹名称").AutoFocus().Submitted() {
+		a.dialogTitle(c, "新建文件夹")
+		if ui.TextInput(c, &a.newDirName).Width(360).Placeholder("文件夹名称").AutoFocus().Submitted() {
 			a.createDir()
 		}
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "取消").Clicked() {
-				a.newDir = false
-			}
-			if ui.PrimaryButton(c, "创建").Clicked() {
-				a.createDir()
-			}
-		})
+		a.dialogActions(c, "创建", a.createDir, func() { a.newDir = false })
 	})
 	// 云端重命名
 	ui.Modal(c, &a.renameMode, func() {
-		ui.Text(c, "重命名").Bold()
-		if ui.TextInput(c, &a.renameName).Placeholder("新名称").AutoFocus().Submitted() {
+		a.dialogTitle(c, "重命名")
+		if ui.TextInput(c, &a.renameName).Width(360).Placeholder("新名称").AutoFocus().Submitted() {
 			a.applyRename()
 		}
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "取消").Clicked() {
-				a.renameMode = false
-			}
-			if ui.PrimaryButton(c, "重命名").Clicked() {
-				a.applyRename()
-			}
-		})
+		a.dialogActions(c, "重命名", a.applyRename, func() { a.renameMode = false })
 	})
 	// 文件详细信息（本地/云端通用）
 	ui.Modal(c, &a.showInfo, func() {
 		t := c.Theme()
 		if a.infoEntry != nil {
 			e := *a.infoEntry
-			kind := "文件"
+			kind, icon := "文件", icons.File
 			if e.IsDir {
-				kind = "文件夹"
+				kind, icon = "文件夹", icons.Folder
 			}
-			ui.Textf(c, "%s — %s", kind, e.Name).Bold().SingleLine()
-			ui.Column(c).Gap(4).Padding(8, 0).Children(func() {
-				a.infoRow(c, "名称", e.Name)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(0, 0, 10, 0).Children(func() {
+				ui.Icon(c, icon).Size(18, 18).TextColor(t.Accent)
+				ui.Text(c, e.Name).Bold().FontSize(15).Grow(1).SingleLine()
+				ui.Text(c, kind).TextColor(t.TextMuted)
+			})
+			ui.Column(c).Gap(2).Padding(4, 0).Children(func() {
 				a.infoRow(c, "路径", e.Path)
 				if !e.IsDir {
 					a.infoRow(c, "大小", a.fmtSize(e.Size))
+				} else if sz, ok := a.dirSizeOf(a.infoSide, e.Path); ok {
+					a.infoRow(c, "大小", a.fmtSize(sz))
 				}
 				a.infoRow(c, "修改时间", e.ModTime.Format("2006-01-02 15:04:05"))
 				if e.ETag != "" {
 					a.infoRow(c, "ETag", e.ETag)
 				}
 			})
-			_ = t
 		}
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+		ui.Row(c).Gap(8).Justify(ui.End).Padding(8, 0, 0, 0).Children(func() {
 			if ui.PrimaryButton(c, "好").Clicked() {
 				a.showInfo = false
 			}
@@ -2407,38 +2433,28 @@ func (a *App) dialogs(c *ui.Context) {
 	})
 	// 上传后删本地确认框（说明删除语义）
 	ui.Modal(c, &a.confirmDeleteAfter, func() {
-		ui.Text(c, "上传后删除本地副本？").Bold()
+		a.dialogTitle(c, "上传后删除本地副本？")
 		ui.Text(c, "所有文件上传成功并校验通过后，本地副本会移入废纸篓。").Wrap()
 		ui.Text(c, "如有任何一个文件失败，本地文件将全部保留。").Wrap().TextColor(c.Theme().TextMuted)
 		ui.Textf(c, "共 %d 个路径待上传。", len(a.pendingUploadPaths)).TextColor(c.Theme().TextMuted)
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "取消").Clicked() {
-				a.confirmDeleteAfter = false
-				a.pendingUploadPaths = nil
-			}
-			if ui.PrimaryButton(c, "开始上传").Clicked() {
-				a.confirmDeleteAfterUpload()
-			}
+		a.dialogActions(c, "开始上传", a.confirmDeleteAfterUpload, func() {
+			a.confirmDeleteAfter = false
+			a.pendingUploadPaths = nil
 		})
 	})
 	// 下载（文件或整个文件夹回本地；删云端副本请手动操作）
 	ui.Modal(c, &a.confirmMigrate, func() {
-		ui.Text(c, "下载到本地").Bold()
+		a.dialogTitle(c, "下载到本地")
 		if len(a.migratePaths) == 1 {
 			ui.Textf(c, "将把 %s 下载到所选位置。", a.migratePaths[0]).Wrap()
 		} else {
 			ui.Textf(c, "将把 %d 项下载到所选位置。", len(a.migratePaths)).Wrap()
 		}
 		ui.Text(c, "文件夹会递归下载整个目录树，下载并校验完成后可在云端栏手动删除副本。").Wrap().TextColor(c.Theme().TextMuted)
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "取消").Clicked() {
-				a.confirmMigrate = false
-			}
-			if ui.PrimaryButton(c, "下载").Clicked() {
-				a.confirmMigrate = false
-				a.startMigrate(false)
-			}
-		})
+		a.dialogActions(c, "下载", func() {
+			a.confirmMigrate = false
+			a.startMigrate(false)
+		}, func() { a.confirmMigrate = false })
 	})
 	// 设置：文件（本地启动目录）+ 扩展 → AI → 通过 MCP 连接的代理
 	ui.Modal(c, &a.showMCPSet, func() {
@@ -2513,7 +2529,7 @@ func (a *App) settingsSection(c *ui.Context, title string) {
 	t := c.Theme()
 	ui.Column(c).Gap(4).Padding(10, 0, 4, 0).Children(func() {
 		ui.Text(c, title).FontSize(12).Bold().TextColor(t.TextMuted)
-		ui.Box(c).Height(1).Fill().Background(t.Border)
+		ui.Box(c).FillWidth().Height(1).Background(t.Border)
 	})
 }
 
