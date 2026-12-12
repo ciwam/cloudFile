@@ -8,19 +8,21 @@
 ```sh
 go build ./...                 # 编译
 go run ./cmd/cloudfile         # 运行（首次启动从 .env.local 导入凭据到 Keychain）
-go build -o /tmp/cloudfile ./cmd/cloudfile
+deploy/build.sh pack           # 打包 .app + .dmg（清缓存，只留 dmg 到 dist/）
+deploy/build.sh run            # 开发模式直接打开窗口测试（退出后清理）
+deploy/build.sh clean          # 仅清理缓存与产物
 ```
 
 凭据在 `.env.local`（已 gitignore）：`WEBDAV_123_URL` / `WEBDAV_123_USERNAME` / `WEBDAV_123_PASSWORD`。
 密码运行时存 macOS Keychain（service 为应用名）。
 
-## 验收测试（全部打真实 123 网盘，跑完自动清理云端测试目录）
+## 验收测试（tests/ 下，全部打真实 123 网盘，跑完自动清理云端测试目录）
 
 ```sh
-go run ./cmd/m1test   # WebDAV 后端：CRUD/冲突策略/大文件
-go run ./cmd/m2test   # 缓存层：全量索引/写穿/级联重命名/搜索
-go run ./cmd/m3test   # 传输队列：批量上传/下载校验/取消/删本地
-go run ./cmd/m5test   # 腾空间：批次删除语义/回迁
+go run ./tests/m1test   # WebDAV 后端：CRUD/冲突策略/大文件
+go run ./tests/m2test   # 缓存层：全量索引/写穿/级联重命名/搜索
+go run ./tests/m3test   # 传输队列：批量上传/下载校验/取消/删本地
+go run ./tests/m5test   # 腾空间：批次删除语义/回迁
 ```
 
 ## 结构
@@ -32,6 +34,10 @@ go run ./cmd/m5test   # 腾空间：批次删除语义/回迁
 - `config/` — 配置 JSON + Keychain
 - `temp/` — 临时下载目录（空间预检/清理）
 - `app/` — mygo UI 主窗口
+- `cmd/cloudfile/` — 主程序入口
+- `tests/` — 真机验收测试（m1/m2/m3/m5）
+- `deploy/` — 构建打包脚本（build.sh）
+- `docs/` — 需求文档
 
 ## 约定
 
