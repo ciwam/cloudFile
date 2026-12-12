@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -54,8 +55,12 @@ func TestRetryFailedTask(t *testing.T) {
 	a.local = &pane{side: "local", cwd: "tmp"}
 	a.cloud = &pane{side: "cloud", cwd: "."}
 
-	// 入队一个会上传失败的任务
-	a.tq.EnqueueUploadBatch("/tmp/retry-src.txt", "retry.txt", 5, vfs.ConflictRename, false, 0)
+	// 入队一个会上传失败的任务（源文件放临时目录，测试自含）
+	src := filepath.Join(t.TempDir(), "retry-src.txt")
+	if err := os.WriteFile(src, []byte("test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.tq.EnqueueUploadBatch(src, "retry.txt", 5, vfs.ConflictRename, false, 0)
 	tt := ui.NewTester(a.view, 1280, 720)
 
 	// 打开进度面板，等到失败态出现"重试"按钮
