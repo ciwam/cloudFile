@@ -721,8 +721,10 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 				if e.IsDir {
 					ic = icons.FolderIcon(e.Name)
 				}
+				// Material 图标自带颜色，用 Image（按 SVG 自身颜色渲染）；
+				// Icon 会按文字色渲染成单色
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, ic).Size(15, 15)
+					ui.Image(c, ic).Size(15, 15)
 					ui.Text(c, e.Name).SingleLine()
 				})
 			case 1:
