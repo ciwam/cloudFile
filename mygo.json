@@ -1,0 +1,6 @@
+{
+  "name": "cloudFile",
+  "identifier": "com.wangs.cloudfile",
+  "main": "./cmd/cloudfile",
+  "out": "build"
+}
