@@ -386,6 +386,16 @@ func (q *Queue) runUpload(t *Task, conflict vfs.Conflict) {
 	}}
 	info, err := q.fs.Put(ctx, t.Remote, progress, t.Size, conflict)
 	if err != nil {
+		// PUT 半途失败/取消会在云端留下不完整文件。安全判断：只有
+		// Rename/跳过策略（云端路径是本任务新建的）才清理残留——
+		// Overwrite 语义下路径上可能是用户原有文件，删了会误伤。
+		// 覆盖语义的半截文件靠大小校验挡（Put 返回错误）。
+		//
+		// 校验大小不一致（err != nil 且云端已有内容）时 Rename 语义
+		// 下该路径也是本任务创建的，可清。
+		if conflict != vfs.ConflictOverwrite {
+			go q.cleanupRemote(t.Remote, err)
+		}
 		if ctx.Err() != nil {
 			q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled })
 			q.taskDone(t)
@@ -513,6 +523,44 @@ func uniqueLocalPath(path string) string {
 
 func (q *Queue) fail(id int, err error) {
 	q.setTask(id, func(t *Task) { t.State = StateFailed; t.Err = err.Error() })
+}
+
+// cleanupRemote 上传失败/取消后删除云端残留（不完整文件）。只在非
+// Overwrite 语义下调用（Rename 语义下该路径是本任务新建的）。失败仅记
+// 日志——删不掉的残留比误删安全。
+func (q *Queue) cleanupRemote(remote string, cause any) {
+	if q.fs == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// 残留判定：云端文件大小与任务大小不符（半截）才删；大小一致说明
+	// 实际已传完（校验误报），保留
+	st, err := q.fs.Stat(ctx, remote)
+	if err != nil {
+		return // 本来就不存在（PUT 根本没到服务端），无需清理
+	}
+	if st.Size == q.taskSizeOf(remote) {
+		logf("[队列] 残留检查 %s：云端大小一致，保留", remote)
+		return
+	}
+	if err := q.fs.Delete(ctx, remote); err != nil {
+		logf("[队列] 清理上传残留失败 %s: %v（可手动删除）", remote, err)
+		return
+	}
+	logf("[队列] 已清理上传残留 %s（%v）", remote, cause)
+}
+
+// taskSizeOf 按远端路径查任务声明大小。
+func (q *Queue) taskSizeOf(remote string) int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, t := range q.tasks {
+		if t.Remote == remote && t.Size > 0 {
+			return t.Size
+		}
+	}
+	return -1
 }
 
 // Cancel 取消任务。
