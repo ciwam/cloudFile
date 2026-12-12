@@ -1,4 +1,5 @@
 // Package app 组装 cloudFile 的主窗口 UI（mygo 原生 UI）。
+// 布局：左右双栏——左侧本地文件，右侧云端存储（123 网盘）。
 package app
 
 import (
@@ -20,61 +21,50 @@ import (
 	"github.com/wangs/cloudFile/vfs"
 )
 
-// App 主应用状态（仅主线程读写；后台 goroutine 用 win.Update 修改）。
+// pane 双栏中一侧的浏览状态（仅主线程读写；后台 goroutine 用 win.Update 修改）。
+type pane struct {
+	side      string // "local" | "cloud"
+	cwd       string // 当前目录 vpath，"." 表示根
+	entries   []vfs.Info
+	loading   bool
+	loadErr   string
+	query     string // 本栏搜索词
+	results   []vfs.Info
+	searching bool
+	selected  int    // 表格选中行
+	selPath   string // 选中项 vpath
+}
+
+// App 主应用状态。
 type App struct {
 	fs    vfs.FS
 	store *cache.Store
 	win   *mygo.Window
 	tq    *transfer.Queue
+	cfg   *config.Config
 
-	// 浏览状态
-	cwd     string // 当前目录 vpath，"." 表示根
-	entries []vfs.Info
-	loading bool
-	loadErr string
-	sortBy  string // name/size/time
-	sortAsc bool
-
-	// 侧栏
-	section  string // "cloud" | "local"
-	localDir string
-
-	// 搜索
-	query     string
-	searching bool
-	results   []vfs.Info
+	local *pane // 左栏：本地文件
+	cloud *pane // 右栏：云端存储
 
 	// 对话框状态
-	renaming   bool
-	renameOld  string
-	renameNew  string
-	newDir     bool // 新建文件夹对话框
+	newDir     bool // 新建文件夹（云端栏）
 	newDirName string
 
-	// 首次索引
-	indexing  bool
-	indexDone int
-	indexMsg  string
-
-	// 设置
-	confirmDel         bool
-	cfg                *config.Config
 	confirmDeleteAfter bool
 	pendingUploadPaths []string
 	confirmMigrate     bool
 	migratePath        string
 
-	// 选中与传输
-	selected  int    // 表格选中行
-	selPath   string // 选中项 vpath
-	showTrans bool   // 传输面板开关
-	transTick bool
+	showTrans bool
 
 	mu sync.Mutex
 }
 
 func New(fs vfs.FS, store *cache.Store) *App {
-	return &App{fs: fs, store: store, cwd: ".", section: "cloud", sortBy: "name", sortAsc: true, confirmDel: true, tq: transfer.NewQueue()}
+	a := &App{fs: fs, store: store, tq: transfer.NewQueue()}
+	a.local = &pane{side: "local", cwd: strings.TrimPrefix(mustHome(), "/")}
+	a.cloud = &pane{side: "cloud", cwd: "."}
+	return a
 }
 
 func Run(fs vfs.FS, store *cache.Store) error {
@@ -90,50 +80,69 @@ func Run(fs vfs.FS, store *cache.Store) error {
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:   "cloudFile",
-			Width:   980,
-			Height:  640,
+			Width:   1280,
+			Height:  720,
 			Content: ui.View(a.view),
 		})
-		a.refreshAsync()
+		a.refreshPane(a.cloud)
 		a.verifyDirAsync(".")
 	})
 	return mygo.App.Run()
-}
-
-// refreshAsync 后台重新加载当前目录（云端优先缓存，随后校验）。
-func (a *App) refreshAsync() {
-	a.win.Update(func() { a.loading = true; a.loadErr = "" })
-	cwd := a.snapshotCwd()
-	go func() {
-		logf("refreshAsync: start cwd=%q", cwd)
-		entries, err := a.loadDir(cwd)
-		logf("refreshAsync: loaded n=%d err=%v", len(entries), err)
-		a.win.Update(func() {
-			logf("refreshAsync: Update callback cwd=%q a.cwd=%q", cwd, a.cwd)
-			if cwd == a.cwd { // 用户可能已切换目录
-				a.entries = entries
-				a.loading = false
-				if err != nil {
-					a.loadErr = err.Error()
-				}
-			}
-		})
-	}()
 }
 
 func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "[cloudFile] "+format+"\n", args...)
 }
 
-func (a *App) snapshotCwd() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.cwd
+func mustHome() string {
+	h, _ := os.UserHomeDir()
+	return h
 }
 
-// loadDir 读缓存渲染，再后台单层校验目录（第二次回调刷新 UI）。
-func (a *App) loadDir(dir string) ([]vfs.Info, error) {
-	if a.section == "local" {
+func parentDir(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		if i == 0 {
+			return "."
+		}
+		return p[:i]
+	}
+	return "."
+}
+
+// localPath 把本地栏 vpath 转回真实文件系统路径。
+func localPath(vpath string) string {
+	if vpath == "." || vpath == "" {
+		return "/"
+	}
+	return "/" + vpath
+}
+
+func (p *pane) snapshotCwd() string {
+	return p.cwd
+}
+
+// ---------- 数据加载 ----------
+
+// refreshPane 后台重新加载某一栏（云端优先缓存）。
+func (a *App) refreshPane(p *pane) {
+	a.win.Update(func() { p.loading = true; p.loadErr = "" })
+	cwd := p.snapshotCwd()
+	go func() {
+		entries, err := a.loadPane(p, cwd)
+		a.win.Update(func() {
+			if cwd == p.cwd { // 用户可能已切换目录
+				p.entries = entries
+				p.loading = false
+				if err != nil {
+					p.loadErr = err.Error()
+				}
+			}
+		})
+	}()
+}
+
+func (a *App) loadPane(p *pane, dir string) ([]vfs.Info, error) {
+	if p.side == "local" {
 		return a.loadLocal(dir)
 	}
 	entries, ok, err := a.store.List(context.Background(), dir)
@@ -152,15 +161,15 @@ func (a *App) loadDir(dir string) ([]vfs.Info, error) {
 
 func (a *App) loadLocal(dir string) ([]vfs.Info, error) {
 	d := localPath(dir)
-	if d == "" {
-		d = string(filepath.Separator) + "Users"
-	}
 	items, err := os.ReadDir(d)
 	if err != nil {
 		return nil, err
 	}
 	var out []vfs.Info
 	for _, it := range items {
+		if strings.HasPrefix(it.Name(), ".") {
+			continue // 本地栏默认不显示隐藏文件
+		}
 		info, err := it.Info()
 		if err != nil {
 			continue
@@ -173,17 +182,25 @@ func (a *App) loadLocal(dir string) ([]vfs.Info, error) {
 			Path: vp, Name: it.Name(), Size: info.Size(), IsDir: it.IsDir(), ModTime: info.ModTime(),
 		})
 	}
+	// 目录在前，各自按名称排序
+	sortEntries(out)
 	return out, nil
 }
 
-func localPath(vpath string) string {
-	if vpath == "." || vpath == "" {
-		return ""
+func sortEntries(entries []vfs.Info) {
+	for i := 1; i < len(entries); i++ {
+		for j := i; j > 0; j-- {
+			a, b := entries[j], entries[j-1]
+			if (a.IsDir && !b.IsDir) || (a.IsDir == b.IsDir && strings.ToLower(a.Name) < strings.ToLower(b.Name)) {
+				entries[j], entries[j-1] = entries[j-1], entries[j]
+			} else {
+				break
+			}
+		}
 	}
-	return "/" + vpath
 }
 
-// verifyDirAsync 后台单层校验当前目录与云端是否一致。
+// verifyDirAsync 后台单层校验云端目录与缓存是否一致。
 func (a *App) verifyDirAsync(dir string) {
 	go func() {
 		cloud, err := a.fs.List(context.Background(), dir)
@@ -191,7 +208,7 @@ func (a *App) verifyDirAsync(dir string) {
 			return // 校验失败静默降级，继续用缓存
 		}
 		a.win.Update(func() {
-			if a.cwd != dir || a.section != "cloud" {
+			if a.cloud.cwd != dir {
 				return
 			}
 			// 合并：以云端为准更新缓存与视图
@@ -201,18 +218,16 @@ func (a *App) verifyDirAsync(dir string) {
 				_ = a.store.Put(context.Background(), e)
 			}
 			entries, _, _ := a.store.List(context.Background(), dir)
-			// 删除云端已不存在的记录
 			for _, cur := range entries {
 				if !seen[cur.Path] {
 					_ = a.store.Delete(context.Background(), cur.Path)
 				}
 			}
 			entries, _, _ = a.store.List(context.Background(), dir)
-			if sameEntries(entries, a.entries) {
+			if sameEntries(entries, a.cloud.entries) {
 				return
 			}
-			a.entries = entries
-			a.applySort()
+			a.cloud.entries = entries
 		})
 	}()
 }
@@ -229,35 +244,221 @@ func sameEntries(a, b []vfs.Info) bool {
 	return true
 }
 
-func (a *App) applySort() {
-	entries := a.entries
-	less := func(i, j int) bool { return false }
-	switch a.sortBy {
-	case "size":
-		less = func(i, j int) bool { return entries[i].Size < entries[j].Size }
-	case "time":
-		less = func(i, j int) bool { return entries[i].ModTime.Before(entries[j].ModTime) }
-	default:
-		less = func(i, j int) bool { return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name) }
+// navigatePane 切换某一栏的目录。
+func (a *App) navigatePane(p *pane, dir string) {
+	a.win.Update(func() {
+		p.cwd = dir
+		p.query = ""
+	})
+	a.refreshPane(p)
+	if p.side == "cloud" {
+		a.verifyDirAsync(dir)
 	}
-	for i := 1; i < len(entries); i++ {
-		for j := i; j > 0 && (less(j, j-1) == a.sortAsc && less(j-1, j) != a.sortAsc); j-- {
-			entries[j], entries[j-1] = entries[j-1], entries[j]
+}
+
+// searchPane 后台搜索某一栏。
+func (a *App) searchPane(p *pane) {
+	q := p.query
+	go func() {
+		var hits []vfs.Info
+		if p.side == "cloud" {
+			hits, _ = a.store.Search(context.Background(), q)
+		} else {
+			hits = searchLocal(localPath(p.cwd), q)
 		}
-	}
-	// 目录始终在前
-	dirFirst := func(arr []vfs.Info) {
-		var dirs, files []vfs.Info
-		for _, e := range arr {
-			if e.IsDir {
-				dirs = append(dirs, e)
-			} else {
-				files = append(files, e)
+		a.win.Update(func() {
+			if p.query == q {
+				p.results = hits
+				p.searching = false
 			}
-		}
-		a.entries = append(dirs, files...)
+		})
+	}()
+}
+
+func searchLocal(dir, q string) []vfs.Info {
+	if dir == "/" {
+		return nil // 根全盘搜索太大，仅支持进入子目录后搜
 	}
-	dirFirst(entries)
+	var out []vfs.Info
+	filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			if err == nil && info.IsDir() && (info.Name() == ".git" || info.Name() == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.Contains(strings.ToLower(info.Name()), strings.ToLower(q)) {
+			vp := strings.TrimPrefix(path, "/")
+			out = append(out, vfs.Info{Path: vp, Name: info.Name(), Size: info.Size(), ModTime: info.ModTime()})
+		}
+		return nil
+	})
+	if len(out) > 200 {
+		out = out[:200]
+	}
+	return out
+}
+
+// ---------- 视图 ----------
+
+func (a *App) view(c *ui.Context) {
+	ui.Column(c).Fill().Children(func() {
+		a.toolbar(c)
+		ui.Row(c).Grow(1).Children(func() {
+			a.paneView(c, a.local, "本地文件", "💾")
+			a.paneView(c, a.cloud, "123 网盘", "☁️")
+			if a.showTrans {
+				a.transferPanel(c)
+			}
+		})
+	})
+	a.dialogs(c)
+}
+
+// toolbar 顶部全局工具栏（作用于选中的一侧；简化：云端操作放云端栏头）。
+func (a *App) toolbar(c *ui.Context) {
+	ui.Toolbar(c, func() {
+		if ui.Button(c.Key("trans-toggle"), "传输").Clicked() {
+			a.showTrans = !a.showTrans
+		}
+		ui.Spacer(c)
+		ui.Textf(c, "本地 ⇄ 123 网盘").TextColor(c.Theme().TextMuted)
+	})
+}
+
+// paneView 一侧栏：标题行 + 操作按钮 + 文件表 + 状态行。
+func (a *App) paneView(c *ui.Context, p *pane, title, icon string) {
+	t := c.Theme()
+	ui.Column(c).Grow(1).Fill().MinWidth(360).Border(1, t.Border).Children(func() {
+		// 栏头
+		ui.Row(c).Padding(8, 12).Gap(8).Children(func() {
+			ui.Textf(c, "%s %s", icon, title).Bold()
+			if p.loading {
+				ui.Spinner(c)
+			}
+			ui.Spacer(c)
+			if ui.Button(c.Key(p.side+"-refresh"), "刷新").Clicked() {
+				a.refreshPane(p)
+				if p.side == "cloud" {
+					a.verifyDirAsync(p.cwd)
+				}
+			}
+			if ui.Button(c.Key(p.side+"-up"), "上级").Disabled(p.cwd == ".").Clicked() {
+				a.navigatePane(p, parentDir(p.cwd))
+			}
+		})
+		// 云端栏专属操作
+		if p.side == "cloud" {
+			ui.Row(c).Padding(0, 12).Gap(6).Children(func() {
+				if ui.Button(c.Key("mkdir"), "新建文件夹").Clicked() {
+					a.win.Update(func() { a.newDir, a.newDirName = true, "" })
+				}
+				if ui.Button(c.Key("upload"), "上传文件").Clicked() {
+					a.pickAndUpload(false, false)
+				}
+				if ui.Button(c.Key("uploaddir"), "上传文件夹").Clicked() {
+					a.pickAndUpload(true, false)
+				}
+				if ui.Button(c.Key("uploaddel"), "上传并删本地").Clicked() {
+					a.pickAndUpload(false, true)
+				}
+				if ui.Button(c.Key("dl"), "下载").Clicked() {
+					a.downloadSelected()
+				}
+				if ui.Button(c.Key("migrate"), "回迁").Clicked() {
+					if p.selPath != "" {
+						a.migratePath = p.selPath
+						a.win.Update(func() { a.confirmMigrate = true })
+					}
+				}
+			})
+		}
+		// 搜索
+		ui.Row(c).Padding(0, 12).Gap(6).Children(func() {
+			ui.SearchField(c, &p.query).Placeholder(searchPlaceholder(p.side)).Grow(1)
+			if p.query != "" && !p.searching {
+				p.searching = true
+				a.searchPane(p)
+			}
+		})
+		// 文件区
+		a.paneFiles(c, p)
+		// 状态行
+		ui.Row(c).Padding(6, 12).Gap(12).Children(func() {
+			dir := p.cwd
+			if dir == "." {
+				dir = "根目录"
+			}
+			if p.side == "local" {
+				dir = "/" + dir
+			}
+			ui.Text(c, dir).TextColor(t.TextMuted).SingleLine()
+			ui.Spacer(c)
+			if p.loadErr != "" {
+				ui.Text(c, p.loadErr).TextColor(t.Danger).SingleLine()
+			} else if p.query != "" {
+				ui.Textf(c, "搜索: %q, %d 项", p.query, len(p.results)).TextColor(t.TextMuted)
+			} else {
+				ui.Textf(c, "%d 项", len(p.entries)).TextColor(t.TextMuted)
+			}
+		})
+	})
+}
+
+// paneFiles 某栏的文件表（或搜索结果）。
+func (a *App) paneFiles(c *ui.Context, p *pane) {
+	entries := p.entries
+	if p.query != "" {
+		entries = p.results
+	}
+	cols := []ui.TableColumn{
+		{Title: "名称"},
+		{Title: "大小", Width: 80, Align: ui.End},
+		{Title: "修改时间", Width: 130},
+	}
+	if p.loadErr != "" && p.query == "" {
+		ui.Text(c, "加载失败: "+p.loadErr).TextColor(c.Theme().Danger).Padding(16)
+		return
+	}
+	n := len(entries)
+	sel := p.selected
+	submitted := false
+	state := &ui.ListState{Selected: &sel}
+	if ui.Table(c, state, cols, n, func(row, col int) {
+		e := entries[row]
+		switch col {
+		case 0:
+			prefix := "📄 "
+			if e.IsDir {
+				prefix = "📁 "
+			}
+			ui.Textf(c, "%s%s", prefix, e.Name).SingleLine()
+		case 1:
+			if !e.IsDir {
+				ui.Text(c, a.fmtSize(e.Size))
+			}
+		case 2:
+			ui.Text(c, e.ModTime.Format("2006-01-02 15:04"))
+		}
+	}).Grow(1).Fill().Submitted() {
+		submitted = true
+	}
+	if sel != p.selected {
+		p.selected = sel
+		if sel >= 0 && sel < n {
+			p.selPath = entries[sel].Path
+		}
+	}
+	if submitted && sel >= 0 && sel < n {
+		e := entries[sel]
+		if e.IsDir {
+			a.navigatePane(p, e.Path)
+		} else if p.side == "cloud" {
+			a.openRemoteFile(e)
+		} else {
+			a.openLocalFile(e.Path)
+		}
+	}
 }
 
 func (a *App) fmtSize(n int64) string {
@@ -272,23 +473,6 @@ func (a *App) fmtSize(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
-}
-
-func (a *App) view(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Fill().Children(func() {
-		a.toolbar(c)
-		ui.Row(c).Grow(1).Children(func() {
-			a.sidebar(c)
-			a.fileArea(c)
-			if a.showTrans {
-				a.transferPanel(c)
-			}
-		})
-		a.statusBar(c)
-		_ = t
-	})
-	a.dialogs(c)
 }
 
 // transferPanel 右侧传输队列面板。
@@ -345,177 +529,14 @@ func (a *App) transferPanel(c *ui.Context) {
 	})
 }
 
-func (a *App) toolbar(c *ui.Context) {
-	ui.Toolbar(c, func() {
-		if a.loading {
-			ui.Spinner(c)
-		}
-		if ui.Button(c.Key("refresh"), "刷新").Clicked() {
-			a.refreshAsync()
-			if a.section == "cloud" {
-				a.verifyDirAsync(a.cwd)
-			}
-		}
-		if a.section == "cloud" {
-			if ui.Button(c.Key("up"), "上级").Disabled(a.cwd == ".").Clicked() {
-				a.navigateTo(parentDir(a.cwd))
-			}
-			if ui.Button(c.Key("mkdir"), "新建文件夹").Clicked() {
-				a.win.Update(func() { a.newDir, a.newDirName = true, "" })
-			}
-			if ui.Button(c.Key("upload"), "上传文件").Clicked() {
-				a.pickAndUpload(false, false)
-			}
-			if ui.Button(c.Key("uploaddir"), "上传文件夹").Clicked() {
-				a.pickAndUpload(true, false)
-			}
-			if ui.Button(c.Key("uploaddel"), "上传并删本地").Clicked() {
-				a.pickAndUpload(false, true)
-			}
-			if ui.Button(c.Key("migrate"), "回迁").Clicked() {
-				if a.selPath != "" {
-					a.migratePath = a.selPath
-					a.win.Update(func() { a.confirmMigrate = true })
-				}
-			}
-			if ui.Button(c.Key("dl"), "下载").Clicked() {
-				a.downloadSelected()
-			}
-		}
-		ui.Spacer(c)
-		ui.SearchField(c, &a.query).Placeholder(searchPlaceholder(a.section)).Width(220)
-		if a.query != "" && !a.searching {
-			a.searching = true
-			q := a.query
-			go func() {
-				var hits []vfs.Info
-				if a.section == "cloud" {
-					hits, _ = a.store.Search(context.Background(), q)
-				} else {
-					hits = a.searchLocal(a.localDir, q)
-				}
-				a.win.Update(func() { a.results = hits; a.searching = false })
-			}()
-		}
-	})
+func searchPlaceholder(side string) string {
+	if side == "cloud" {
+		return "搜索云端文件"
+	}
+	return "搜索本地文件"
 }
 
-func (a *App) searchLocal(dir, q string) []vfs.Info {
-	d := localPath(dir)
-	if d == "" {
-		return nil
-	}
-	var out []vfs.Info
-	filepath.Walk(d, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			if err == nil && info.IsDir() && (info.Name() == ".git" || info.Name() == "node_modules") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if strings.Contains(strings.ToLower(info.Name()), strings.ToLower(q)) {
-			vp := strings.TrimPrefix(path, "/")
-			out = append(out, vfs.Info{Path: vp, Name: info.Name(), Size: info.Size(), ModTime: info.ModTime()})
-		}
-		return nil
-	})
-	if len(out) > 200 {
-		out = out[:200]
-	}
-	return out
-}
-
-func (a *App) sidebar(c *ui.Context) {
-	ui.Sidebar(c, &a.section, func() {
-		ui.SidebarSection(c, "位置", nil, func() {
-			ui.SidebarItem(c, "cloud", nil, "123 网盘")
-			ui.SidebarItem(c, "local", nil, "本地文件")
-		})
-	}).Width(180).Changed() // Changed 由框架在切换时触发视图重建
-	// 切换 section 时重载目录
-	if a.section == "local" && a.localDir == "" {
-		a.localDir = "."
-		u, _ := os.UserHomeDir()
-		_ = u
-		a.localDir = strings.TrimPrefix(mustHome(), "/")
-		a.cwd = a.localDir
-		a.refreshAsync()
-	} else if a.section == "cloud" && !strings.HasPrefix(a.cwd, ".") {
-		// 从 local 切回 cloud：cwd 里存的是云路径才有效
-	}
-}
-
-func mustHome() string {
-	h, _ := os.UserHomeDir()
-	return h
-}
-
-func (a *App) fileArea(c *ui.Context) {
-	if a.indexing {
-		ui.Column(c).Fill().Center().Gap(12).Children(func() {
-			ui.Textf(c, "正在建立索引… %d", a.indexDone)
-			ui.Progress(c, -1).Width(280)
-			ui.Text(c, a.indexMsg).TextColor(c.Theme().TextMuted)
-		})
-		return
-	}
-	if a.query != "" {
-		a.resultTable(c)
-		return
-	}
-	a.fileTable(c)
-}
-
-func (a *App) fileTable(c *ui.Context) {
-	cols := []ui.TableColumn{
-		{Title: "名称"},
-		{Title: "大小", Width: 90, Align: ui.End},
-		{Title: "修改时间", Width: 150},
-	}
-	if a.loadErr != "" {
-		ui.Text(c, "加载失败: "+a.loadErr).TextColor(c.Theme().Danger).Padding(16)
-		return
-	}
-	n := len(a.entries)
-	sel := a.selected
-	submitted := false
-	state := &ui.ListState{Selected: &sel}
-	if ui.Table(c, state, cols, n, func(row, col int) {
-		e := a.entries[row]
-		switch col {
-		case 0:
-			prefix := "📄 "
-			if e.IsDir {
-				prefix = "📁 "
-			}
-			ui.Textf(c, "%s%s", prefix, e.Name).SingleLine()
-		case 1:
-			if !e.IsDir {
-				ui.Text(c, a.fmtSize(e.Size))
-			}
-		case 2:
-			ui.Text(c, e.ModTime.Format("2006-01-02 15:04"))
-		}
-	}).Grow(1).Submitted() {
-		submitted = true
-	}
-	if sel != a.selected {
-		a.selected = sel
-		if sel >= 0 && sel < n {
-			a.selPath = a.entries[sel].Path
-		}
-	}
-	if submitted && sel >= 0 && sel < n {
-		e := a.entries[sel]
-		if e.IsDir {
-			a.navigateTo(e.Path)
-		} else if a.section == "cloud" {
-			a.openRemoteFile(e)
-		} else {
-			a.openLocalFile(e.Path)
-		}
-	}
-}
+// ---------- 文件操作 ----------
 
 // openRemoteFile 云端文件下载到临时目录后用系统默认应用打开。
 func (a *App) openRemoteFile(e vfs.Info) {
@@ -523,10 +544,9 @@ func (a *App) openRemoteFile(e vfs.Info) {
 	go func() {
 		local, err := temp.Prepare(e.Size)
 		if err != nil {
-			win.Update(func() { a.loadErr = "无法打开: " + err.Error() })
+			win.Update(func() { a.cloud.loadErr = "无法打开: " + err.Error() })
 			return
 		}
-		// 下载到临时文件
 		t := a.tq.EnqueueDownload(e.Path, local, e.Size)
 		deadline := time.Now().Add(10 * time.Minute)
 		for time.Now().Before(deadline) {
@@ -551,7 +571,7 @@ func (a *App) openRemoteFile(e vfs.Info) {
 			a.openLocalPath(local)
 		} else {
 			os.Remove(local)
-			win.Update(func() { a.loadErr = "下载失败: " + e.Name })
+			win.Update(func() { a.cloud.loadErr = "下载失败: " + e.Name })
 		}
 	}()
 }
@@ -565,130 +585,14 @@ func (a *App) openLocalFile(vpath string) {
 	a.openLocalPath(localPath(vpath))
 }
 
-func (a *App) resultTable(c *ui.Context) {
-	cols := []ui.TableColumn{
-		{Title: "结果", Width: 260},
-		{Title: "路径"},
-		{Title: "大小", Width: 90, Align: ui.End},
-	}
-	n := len(a.results)
-	var sel int
-	state := &ui.ListState{Selected: &sel}
-	ui.Table(c, state, cols, n, func(row, col int) {
-		e := a.results[row]
-		switch col {
-		case 0:
-			ui.Text(c, e.Name).SingleLine()
-		case 1:
-			ui.Text(c, e.Path).SingleLine().TextColor(c.Theme().TextMuted)
-		case 2:
-			if !e.IsDir {
-				ui.Text(c, a.fmtSize(e.Size))
-			}
-		}
-	}).Grow(1)
-}
-
-func (a *App) statusBar(c *ui.Context) {
-	summary := fmt.Sprintf("%d 项", len(a.entries))
-	if a.query != "" {
-		summary = fmt.Sprintf("搜索: %q, %d 项", a.query, len(a.results))
-	}
-	dir := a.cwd
-	if dir == "." {
-		dir = "根目录"
-	}
-	if a.section == "local" {
-		dir = "/" + dir
-	}
-	ui.Row(c).Padding(6, 12).Gap(12).Children(func() {
-		ui.Text(c, dir).TextColor(c.Theme().TextMuted).SingleLine()
-		ui.Spacer(c)
-		ui.Text(c, summary).TextColor(c.Theme().TextMuted)
-	})
-}
-
-func (a *App) navigateTo(dir string) {
-	a.win.Update(func() {
-		a.cwd = dir
-		a.query = ""
-	})
-	a.refreshAsync()
-	if a.section == "cloud" {
-		a.verifyDirAsync(dir)
-	}
-}
-
-func (a *App) dialogs(c *ui.Context) {
-	// 新建文件夹
-	ui.Modal(c, &a.newDir, func() {
-		ui.Text(c, "新建文件夹").Bold()
-		if ui.TextInput(c, &a.newDirName).Placeholder("文件夹名称").AutoFocus().Submitted() {
-			a.createDir()
-		}
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "取消").Clicked() {
-				a.newDir = false
-			}
-			if ui.PrimaryButton(c, "创建").Clicked() {
-				a.createDir()
-			}
-		})
-	})
-	// 上传后删本地确认框（说明删除语义）
-	ui.Modal(c, &a.confirmDeleteAfter, func() {
-		ui.Text(c, "上传后删除本地副本？").Bold()
-		ui.Text(c, "所有文件上传成功并校验通过后，本地副本会移入废纸篓。").Wrap()
-		ui.Text(c, "如有任何一个文件失败，本地文件将全部保留。").Wrap().TextColor(c.Theme().TextMuted)
-		ui.Textf(c, "共 %d 个路径待上传。", len(a.pendingUploadPaths)).TextColor(c.Theme().TextMuted)
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "取消").Clicked() {
-				a.confirmDeleteAfter = false
-				a.pendingUploadPaths = nil
-			}
-			if ui.PrimaryButton(c, "开始上传").Clicked() {
-				a.confirmDeleteAfterUpload()
-			}
-		})
-	})
-	// 回迁（下载整个文件夹回本地并可选删云端副本）
-	ui.Modal(c, &a.confirmMigrate, func() {
-		ui.Text(c, "回迁到本地").Bold()
-		ui.Textf(c, "将把 %s 下载到所选位置。", a.migratePath).Wrap()
-		ui.Text(c, "下载并校验完成后，可选择删除云端副本腾出空间。").Wrap().TextColor(c.Theme().TextMuted)
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "取消").Clicked() {
-				a.confirmMigrate = false
-			}
-			if ui.Button(c, "下载并删云端").Clicked() {
-				a.confirmMigrate = false
-				a.startMigrate(true)
-			}
-			if ui.PrimaryButton(c, "仅下载").Clicked() {
-				a.confirmMigrate = false
-				a.startMigrate(false)
-			}
-		})
-	})
-}
-
-func (a *App) toast(c *ui.Context, msg string) {
-	if c != nil {
-		c.Toast(msg)
-	}
-}
-
+// createDir 云端栏新建文件夹。
 func (a *App) createDir() {
 	name := strings.TrimSpace(a.newDirName)
 	a.newDir = false
 	if name == "" {
 		return
 	}
-	if a.section != "cloud" {
-		a.win.Update(func() { a.loadErr = "本地目录请在 Finder 中创建"; a.win.Invalidate() })
-		return
-	}
-	dir := a.cwd
+	dir := a.cloud.cwd
 	target := name
 	if dir != "." {
 		target = dir + "/" + name
@@ -699,29 +603,12 @@ func (a *App) createDir() {
 			if err == nil {
 				// 写穿缓存
 				_ = a.store.Put(context.Background(), vfs.Info{Path: target, Name: name, IsDir: true, ModTime: time.Now()})
-				a.refreshAsync()
+				a.refreshPane(a.cloud)
 			} else {
-				a.loadErr = "创建失败: " + err.Error()
+				a.cloud.loadErr = "创建失败: " + err.Error()
 			}
 		})
 	}()
-}
-
-func parentDir(p string) string {
-	if i := strings.LastIndex(p, "/"); i >= 0 {
-		if i == 0 {
-			return "."
-		}
-		return p[:i]
-	}
-	return "."
-}
-
-func searchPlaceholder(section string) string {
-	if section == "cloud" {
-		return "搜索云端文件"
-	}
-	return "搜索本地文件"
 }
 
 // pickAndUpload 弹文件/文件夹选择框，加入上传队列。
@@ -740,7 +627,7 @@ func (a *App) pickAndUpload(dir bool, deleteAfter bool) {
 			return
 		}
 		win.Update(func() {
-			base := a.cwd
+			base := a.cloud.cwd
 			if deleteAfter {
 				// 确认框：说明删除语义
 				a.confirmDeleteAfter = true
@@ -763,18 +650,19 @@ func (a *App) confirmDeleteAfterUpload() {
 	if len(a.pendingUploadPaths) == 0 {
 		return
 	}
-	base := a.cwd
+	base := a.cloud.cwd
 	batch := a.tq.NextBatchID()
 	for _, p := range a.pendingUploadPaths {
 		a.uploadPathBatch(p, base, batch)
 	}
 	a.pendingUploadPaths = nil
 	a.tq.SetBatchCompletion(batch, func(failed int) {
-		// failed>0: 全保留；failed==0: 全部成功，删本地（队列内部已按任务删）
 		if failed > 0 {
-			a.win.Update(func() { a.loadErr = fmt.Sprintf("上传批次有 %d 个失败，本地文件已全部保留", failed) })
+			a.win.Update(func() {
+				a.cloud.loadErr = fmt.Sprintf("上传批次有 %d 个失败，本地文件已全部保留", failed)
+			})
 		} else {
-			a.win.Update(func() { a.refreshAsync() })
+			a.win.Update(func() { a.refreshPane(a.cloud) })
 		}
 	})
 }
@@ -796,7 +684,6 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 		remote = remoteBase + "/" + name
 	}
 	if info.IsDir() {
-		// 文件夹：先建目录，再递归每个文件
 		_ = a.fs.MkdirAll(context.Background(), remote)
 		_ = a.store.Put(context.Background(), vfs.Info{Path: remote, Name: name, IsDir: true, ModTime: info.ModTime()})
 		entries, _ := os.ReadDir(localPath)
@@ -812,20 +699,21 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 
 // downloadSelected 把选中的云端文件/文件夹下载到用户选择的位置。
 func (a *App) downloadSelected() {
-	if a.selPath == "" || a.section != "cloud" {
+	remote := a.cloud.selPath
+	if remote == "" {
 		return
 	}
 	win := a.win
-	remote := a.selPath
 	isDir := false
-	for _, e := range a.entries {
+	var size int64
+	for _, e := range a.cloud.entries {
 		if e.Path == remote {
 			isDir = e.IsDir
+			size = e.Size
 		}
 	}
 	go func() {
 		if isDir {
-			// 文件夹下载：让用户选目标目录
 			dests, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择下载位置", Directory: true})
 			if err != nil || len(dests) == 0 {
 				return
@@ -840,12 +728,6 @@ func (a *App) downloadSelected() {
 		win.Update(func() {
 			a.tq.SetFS(a.fs)
 			a.tq.SetOnChange(func() { a.win.Invalidate() })
-			var size int64
-			for _, e := range a.entries {
-				if e.Path == remote {
-					size = e.Size
-				}
-			}
 			a.tq.EnqueueDownload(remote, dest, size)
 			a.showTrans = true
 		})
@@ -907,7 +789,6 @@ func (a *App) startMigrate(delRemote bool) {
 			a.downloadTree(remote, dests[0])
 			a.showTrans = true
 		})
-		// 下载完成后删云端副本（简化：等队列清空后删除）
 		if delRemote {
 			go func() {
 				deadline := time.Now().Add(2 * time.Hour)
@@ -915,7 +796,9 @@ func (a *App) startMigrate(delRemote bool) {
 					if a.tq.ActiveCount() == 0 {
 						_ = a.fs.Delete(context.Background(), remote)
 						_ = a.store.Delete(context.Background(), remote)
-						win.Update(func() { a.refreshAsync() })
+						win.Update(func() {
+							a.refreshPane(a.cloud)
+						})
 						return
 					}
 					time.Sleep(time.Second)
@@ -923,4 +806,59 @@ func (a *App) startMigrate(delRemote bool) {
 			}()
 		}
 	}()
+}
+
+// ---------- 对话框 ----------
+
+func (a *App) dialogs(c *ui.Context) {
+	// 新建文件夹（云端）
+	ui.Modal(c, &a.newDir, func() {
+		ui.Text(c, "新建文件夹").Bold()
+		if ui.TextInput(c, &a.newDirName).Placeholder("文件夹名称").AutoFocus().Submitted() {
+			a.createDir()
+		}
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.Button(c, "取消").Clicked() {
+				a.newDir = false
+			}
+			if ui.PrimaryButton(c, "创建").Clicked() {
+				a.createDir()
+			}
+		})
+	})
+	// 上传后删本地确认框（说明删除语义）
+	ui.Modal(c, &a.confirmDeleteAfter, func() {
+		ui.Text(c, "上传后删除本地副本？").Bold()
+		ui.Text(c, "所有文件上传成功并校验通过后，本地副本会移入废纸篓。").Wrap()
+		ui.Text(c, "如有任何一个文件失败，本地文件将全部保留。").Wrap().TextColor(c.Theme().TextMuted)
+		ui.Textf(c, "共 %d 个路径待上传。", len(a.pendingUploadPaths)).TextColor(c.Theme().TextMuted)
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.Button(c, "取消").Clicked() {
+				a.confirmDeleteAfter = false
+				a.pendingUploadPaths = nil
+			}
+			if ui.PrimaryButton(c, "开始上传").Clicked() {
+				a.confirmDeleteAfterUpload()
+			}
+		})
+	})
+	// 回迁（下载整个文件夹回本地并可选删云端副本）
+	ui.Modal(c, &a.confirmMigrate, func() {
+		ui.Text(c, "回迁到本地").Bold()
+		ui.Textf(c, "将把 %s 下载到所选位置。", a.migratePath).Wrap()
+		ui.Text(c, "下载并校验完成后，可选择删除云端副本腾出空间。").Wrap().TextColor(c.Theme().TextMuted)
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.Button(c, "取消").Clicked() {
+				a.confirmMigrate = false
+			}
+			if ui.Button(c, "下载并删云端").Clicked() {
+				a.confirmMigrate = false
+				a.startMigrate(true)
+			}
+			if ui.PrimaryButton(c, "仅下载").Clicked() {
+				a.confirmMigrate = false
+				a.startMigrate(false)
+			}
+		})
+	})
 }
