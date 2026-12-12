@@ -25,6 +25,8 @@ type Config struct {
 	DeleteAfterUpload bool `json:"delete_after_upload"`
 	// 上传确认框
 	ConfirmDelete bool `json:"confirm_delete"`
+	// 本地文件页启动时打开的目录（空 = 用户主目录）
+	LocalStartDir string `json:"local_start_dir"`
 	// MCP：允许 AI 代理通过本地 MCP 服务连接
 	MCPEnabled bool `json:"mcp_enabled"`
 	MCPPort    int  `json:"mcp_port"`

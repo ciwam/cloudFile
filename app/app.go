@@ -40,6 +40,10 @@ type pane struct {
 	// ListState，每帧新建会把列表当成"刚换的新列表"，用户滚动被丢弃
 	// （表现为触控板滑动无效、画面回弹）。导航到新目录时置 nil 重建。
 	tableState *ui.ListState
+
+	// chosen 是多选集合（键为条目 vpath）：mygo 的 Selection 支持
+	// Cmd/Ctrl 点击切换、Shift 范围选择，框架内建。
+	chosen ui.Selection[string]
 }
 
 // App 主应用状态。
@@ -65,7 +69,7 @@ type App struct {
 	confirmDeleteAfter bool
 	pendingUploadPaths []string
 	confirmMigrate     bool
-	migratePath        string
+	migratePaths       []string // 待下载的云端路径（多选时可多个）
 
 	showTrans bool
 
@@ -76,6 +80,7 @@ type App struct {
 	mcpSrv      *mcp.Server
 	showMCPSet  bool   // 设置对话框开关
 	mcpPortText string // 端口输入框草稿
+	startDirText string // 本地启动目录输入框草稿
 
 	mu sync.Mutex
 }
@@ -96,6 +101,14 @@ func Run(fs vfs.FS, store *cache.Store) error {
 	}
 	a.cfg = cfg
 	a.mcpPortText = fmt.Sprintf("%d", cfg.MCPPort)
+	a.startDirText = cfg.LocalStartDir
+	if dir := strings.TrimSpace(cfg.LocalStartDir); dir != "" {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			a.local.cwd = strings.TrimPrefix(dir, "/")
+		} else {
+			logf("启动目录无效，用主目录: %s", dir)
+		}
+	}
 	a.wireTransferCallbacks()
 	a.wireMCP(cfg)
 	temp.Cleanup(cfg.TempFileDays) // 启动时清崩溃残留与过期临时文件
@@ -281,7 +294,8 @@ func (a *App) mcpSearch(query string) (any, error) {
 	return a.store.Search(context.Background(), query)
 }
 
-// saveMCPSettings 应用 MCP 设置：即时开关/换端口生效，并持久化配置。
+// saveMCPSettings 应用设置对话框的全部设置：MCP 即时开关/换端口生效，
+// 本地启动目录即时切换本地栏，并持久化配置。
 func (a *App) saveMCPSettings() {
 	port := 0
 	_, _ = fmt.Sscanf(strings.TrimSpace(a.mcpPortText), "%d", &port)
@@ -289,6 +303,7 @@ func (a *App) saveMCPSettings() {
 		port = 27879
 	}
 	a.cfg.MCPPort = port
+	a.cfg.LocalStartDir = strings.TrimSpace(a.startDirText)
 	if err := a.mcpSrv.SetEnabled(a.cfg.MCPEnabled, port); err != nil {
 		logf("MCP 应用设置失败: %v", err)
 	}
@@ -296,7 +311,25 @@ func (a *App) saveMCPSettings() {
 		logf("配置保存失败: %v", err)
 	}
 	a.showMCPSet = false
+	// 启动目录立即生效：目录存在才切，并清空选择回到顶部
+	if dir := a.cfg.LocalStartDir; dir != "" {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			a.navigatePane(a.local, strings.TrimPrefix(dir, "/"))
+		}
+	}
 	a.win.Update(func() {})
+}
+
+// pickStartDir 打开文件夹选择对话框，把结果填进启动目录输入框。
+func (a *App) pickStartDir() {
+	win := a.win
+	go func() {
+		dirs, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择启动目录", Directory: true})
+		if err != nil || len(dirs) == 0 {
+			return
+		}
+		win.Update(func() { a.startDirText = dirs[0] })
+	}()
 }
 
 func mustHome() string {
@@ -458,6 +491,7 @@ func (a *App) navigatePane(p *pane, dir string) {
 	p.cwd = dir
 	p.query = ""
 	p.selected, p.selPath = -1, ""
+	p.chosen.Clear()
 	p.tableState = nil // 新目录：重建表状态，滚动回顶部
 	a.refreshPane(p)
 	if p.side == "cloud" {
@@ -537,6 +571,7 @@ func (a *App) toolbar(c *ui.Context) {
 		}
 		if ui.Button(c.Key("settings"), "设置").Clicked() {
 			a.mcpPortText = fmt.Sprintf("%d", a.cfg.MCPPort)
+			a.startDirText = a.cfg.LocalStartDir
 			a.win.Update(func() { a.showMCPSet = true })
 		}
 		ui.Spacer(c)
@@ -628,6 +663,16 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 		p.tableState.Selected = &sel
 	}
 	state := p.tableState
+	// 多选：键用 vpath，随条目走；Cmd/Ctrl 点击切换、Shift 范围选择由
+	// 框架内建。单选（Selected）仍是"当前行"，双击/回车用它打开。
+	state.Key = func(i int) any {
+		if i < 0 || i >= n {
+			return ""
+		}
+		return entries[i].Path
+	}
+	state.Selection = &p.chosen
+	state.MenuKeepsSelection = true
 	// 拖出行：本地栏拖出本地绝对路径（FileData 可直接给 Finder/云端栏），
 	// 云端栏拖出云端 vpath（由本栏或对栏的 Drop 接收）
 	state.DragRows = func(rows []int) any {
@@ -688,8 +733,21 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 			openRow = row
 		}
 	}).Grow(1).Fill()
-	// 右键空白处（未落在行上）也弹菜单：按当前目录操作
-	table.ContextMenu(func(m *ui.Menu) { a.blankMenuItems(m, p) })
+	// 右键空白处（未落在行 cell 上）也弹菜单：有多选时弹行菜单（批量
+	// 操作选中项，Finder 习惯——选中块内列间空白也按行处理），否则按
+	// 当前目录操作
+	table.ContextMenu(func(m *ui.Menu) {
+		if es := p.chosenEntries(entries); len(es) > 0 {
+			rp := closurePane{p, es[len(es)-1]}
+			if p.side == "local" {
+				a.rowMenu(rp, m)
+			} else {
+				a.cloudRowMenu(rp, m)
+			}
+			return
+		}
+		a.blankMenuItems(m, p)
+	})
 	if table.Submitted() {
 		openRow = sel
 	}
@@ -711,73 +769,145 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 	}
 }
 
-// rowContextMenu 给行单元格挂右键菜单。本地栏：打开/上传/上传并删本地/
-// 在 Finder 中显示/移到废纸篓/显示简介；云端栏：下载/回迁/重命名/删除/
-// 详细信息。
-func (a *App) rowContextMenu(cell ui.Element, p *pane, e vfs.Info) {
-	// 右键一个未选中的行先选中它（Finder 习惯），菜单按该行操作
-	if p.selPath != e.Path {
-		for i, en := range p.entries {
-			if en.Path == e.Path {
-				p.selected = i
-				p.selPath = e.Path
-				break
-			}
+// closurePane 行右键菜单闭包需要的最小信息（菜单打开时才跑）。
+type closurePane struct {
+	p *pane
+	e vfs.Info
+}
+
+// chosenEntries 返回当前多选的条目（按表格顺序）。选中集合为空或只有
+// 一行时，回落到当前行（p.selected），保证右键菜单始终有操作对象。
+func (p *pane) chosenEntries(entries []vfs.Info) []vfs.Info {
+	if p.chosen.Len() == 0 {
+		if p.selected >= 0 && p.selected < len(entries) {
+			return []vfs.Info{entries[p.selected]}
+		}
+		return nil
+	}
+	out := make([]vfs.Info, 0, p.chosen.Len())
+	for i, e := range entries {
+		if p.chosen.Has(e.Path) {
+			out = append(out, entries[i])
 		}
 	}
+	return out
+}
+
+// rowContextMenu 给行单元格挂右键菜单。本地栏：上传/上传并删本地/
+// 在 Finder 中显示/移到废纸篓/显示简介；云端栏：下载/重命名/删除/
+// 详细信息。多选（Cmd 点击、Shift 点击）时批量操作。
+func (a *App) rowContextMenu(cell ui.Element, p *pane, e vfs.Info) {
 	if p.side == "local" {
-		cell.ContextMenu(func(m *ui.Menu) { a.localMenuItems(m, e) })
+		cell.ContextMenu(func(m *ui.Menu) { a.rowMenu(closurePane{p, e}, m) })
 	} else {
-		cell.ContextMenu(func(m *ui.Menu) { a.cloudMenuItems(m, e) })
+		cell.ContextMenu(func(m *ui.Menu) { a.cloudRowMenu(closurePane{p, e}, m) })
 	}
 }
 
-// localMenuItems 本地栏行右键菜单项。
-func (a *App) localMenuItems(m *ui.Menu, e vfs.Info) {
+// rowMenu 本地栏行右键菜单（菜单打开时才跑，多选时批量）。
+func (a *App) rowMenu(rp closurePane, m *ui.Menu) {
+	p, e := rp.p, rp.e
+	a.retargetMenu(p, e)
+	es := p.chosenEntries(p.entries)
+	names := entryNames(es)
 	item := func(label string, fn func()) {
 		if m.Item(label).Chosen() {
-			logf("[menu] chosen %q for %s", label, e.Name)
+			logf("[menu] chosen %q for %v", label, names)
 			fn()
 		}
 	}
 	item("上传到云端", func() {
-		a.uploadPath(localPath(e.Path), a.cloud.cwd, false)
+		for _, e := range es {
+			a.uploadPath(localPath(e.Path), a.cloud.cwd, false)
+		}
 		a.showTrans = true
 	})
 	item("上传并删本地", func() {
-		a.uploadPath(localPath(e.Path), a.cloud.cwd, true)
+		for _, e := range es {
+			a.uploadPath(localPath(e.Path), a.cloud.cwd, true)
+		}
 		a.showTrans = true
 	})
 	m.Separator()
-	item("在 Finder 中显示", func() { mygo.Shell.OpenPath(filepath.Dir(localPath(e.Path))) })
-	item("移到废纸篓", func() { a.trashLocalEntry(e) })
+	item("在 Finder 中显示", func() {
+		if len(es) > 0 {
+			mygo.Shell.OpenPath(filepath.Dir(localPath(es[0].Path)))
+		}
+	})
+	item("移到废纸篓", func() {
+		for _, e := range es {
+			a.trashLocalEntry(e)
+		}
+	})
 	m.Separator()
 	item("显示简介", func() {
-		ie := e
-		a.win.Update(func() { a.infoEntry = &ie; a.showInfo = true })
+		e := es[len(es)-1]
+		a.win.Update(func() { a.infoEntry = &e; a.showInfo = true })
 	})
 }
 
-// cloudMenuItems 云端栏行右键菜单项。
-func (a *App) cloudMenuItems(m *ui.Menu, e vfs.Info) {
+// cloudRowMenu 云端栏行右键菜单（多选时批量；重命名/详细信息只在单选时给）。
+func (a *App) cloudRowMenu(rp closurePane, m *ui.Menu) {
+	p, e := rp.p, rp.e
+	a.retargetMenu(p, e)
+	es := p.chosenEntries(p.entries)
+	names := entryNames(es)
 	item := func(label string, fn func()) {
 		if m.Item(label).Chosen() {
-			logf("[menu] chosen %q for %s", label, e.Name)
+			logf("[menu] chosen %q for %v", label, names)
 			fn()
 		}
 	}
 	item("下载", func() {
-		a.migratePath = e.Path
+		for _, e := range es {
+			a.migratePaths = append(a.migratePaths, e.Path)
+		}
 		a.confirmMigrate = true
 	})
 	m.Separator()
-	item("重命名…", func() { a.renameMode, a.renameName = true, e.Name })
-	item("删除", func() { a.deleteCloudEntry(e) })
+	if len(es) == 1 {
+		item("重命名…", func() { a.renameMode, a.renameName = true, es[0].Name })
+	}
+	item("删除", func() {
+		for _, e := range es {
+			a.deleteCloudEntry(e)
+		}
+	})
 	m.Separator()
 	item("详细信息", func() {
-		ie := e
-		a.win.Update(func() { a.infoEntry = &ie; a.showInfo = true })
+		e := es[len(es)-1]
+		a.win.Update(func() { a.infoEntry = &e; a.showInfo = true })
 	})
+}
+
+// retargetMenu 右键一个未选中的行时改选它（Finder 习惯）。mygo 的
+// MenuKeepsSelection 只保留已选中行的多选，未选中行要自己改选。
+// 只在菜单打开的这一刻跑——不能放 build 路径，否则每帧都清空多选。
+func (a *App) retargetMenu(p *pane, e vfs.Info) {
+	if p.chosen.Has(e.Path) {
+		return
+	}
+	p.chosen.Clear()
+	for i, en := range p.entries {
+		if en.Path == e.Path {
+			p.selected, p.selPath = i, e.Path
+			break
+		}
+	}
+	p.chosen.Add(e.Path)
+}
+
+// entryNames 最多取前 3 个名字，用于菜单日志。
+func entryNames(es []vfs.Info) []string {
+	ns := make([]string, 0, len(es))
+	for i, e := range es {
+		if i == 3 {
+			ns = append(ns, fmt.Sprintf("等 %d 项", len(es)))
+			break
+		}
+		ns = append(ns, e.Name)
+	}
+	return ns
 }
 
 // blankMenuItems 右键空白处（未选中任何行）的菜单：按当前目录操作。
@@ -1427,20 +1557,23 @@ func (a *App) downloadTreeAt(remote, destDir string) {
 	}
 }
 
-// startMigrate 回迁：下载云端目录到本地，delRemote 时校验后删云端副本。
+// startMigrate 下载云端条目到本地（多选时逐个入队），delRemote 时校验后删云端副本。
 func (a *App) startMigrate(delRemote bool) {
-	if a.migratePath == "" {
+	if len(a.migratePaths) == 0 {
 		return
 	}
 	win := a.win
-	remote := a.migratePath
+	remotes := a.migratePaths
+	a.migratePaths = nil
 	go func() {
 		dests, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择下载位置", Directory: true})
 		if err != nil || len(dests) == 0 {
 			return
 		}
 		win.Update(func() {
-			a.downloadTree(remote, dests[0])
+			for _, remote := range remotes {
+				a.downloadTree(remote, dests[0])
+			}
 			a.showTrans = true
 		})
 		if delRemote {
@@ -1448,8 +1581,10 @@ func (a *App) startMigrate(delRemote bool) {
 				deadline := time.Now().Add(2 * time.Hour)
 				for time.Now().Before(deadline) {
 					if a.tq.ActiveCount() == 0 {
-						_ = a.fs.Delete(context.Background(), remote)
-						_ = a.store.Delete(context.Background(), remote)
+						for _, remote := range remotes {
+							_ = a.fs.Delete(context.Background(), remote)
+							_ = a.store.Delete(context.Background(), remote)
+						}
 						win.Update(func() {
 							a.refreshPane(a.cloud)
 						})
@@ -1543,7 +1678,11 @@ func (a *App) dialogs(c *ui.Context) {
 	// 下载（文件或整个文件夹回本地；删云端副本请手动操作）
 	ui.Modal(c, &a.confirmMigrate, func() {
 		ui.Text(c, "下载到本地").Bold()
-		ui.Textf(c, "将把 %s 下载到所选位置。", a.migratePath).Wrap()
+		if len(a.migratePaths) == 1 {
+			ui.Textf(c, "将把 %s 下载到所选位置。", a.migratePaths[0]).Wrap()
+		} else {
+			ui.Textf(c, "将把 %d 项下载到所选位置。", len(a.migratePaths)).Wrap()
+		}
 		ui.Text(c, "文件夹会递归下载整个目录树，下载并校验完成后可在云端栏手动删除副本。").Wrap().TextColor(c.Theme().TextMuted)
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			if ui.Button(c, "取消").Clicked() {
@@ -1555,9 +1694,23 @@ func (a *App) dialogs(c *ui.Context) {
 			}
 		})
 	})
-	// 设置：扩展 → AI → 通过 MCP 连接的代理
+	// 设置：文件（本地启动目录）+ 扩展 → AI → 通过 MCP 连接的代理
 	ui.Modal(c, &a.showMCPSet, func() {
 		t := c.Theme()
+		ui.Text(c, "设置 — 文件").Bold()
+		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Text(c, "启动时打开的本地目录")
+				ui.Text(c, "留空打开主目录。下次启动生效，保存后立即切换。").TextColor(t.TextMuted).Wrap()
+			})
+			ui.Spacer(c)
+		})
+		ui.Row(c).Gap(8).Padding(4, 0).Children(func() {
+			ui.TextInput(c, &a.startDirText).Grow(1).Placeholder(mustHome())
+			if ui.Button(c, "选择…").Clicked() {
+				a.pickStartDir()
+			}
+		})
 		ui.Text(c, "设置 — 扩展").Bold()
 		ui.Text(c, "AI").Bold().Padding(8, 0, 0, 0)
 		ui.Row(c).Gap(12).Padding(4, 0).Children(func() {
