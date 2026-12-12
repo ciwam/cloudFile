@@ -80,3 +80,27 @@ func TestEvict(t *testing.T) {
 	}
 	os.Remove(Path("k4", ".bin"))
 }
+
+func TestFinalizeOversizeKeptInTemp(t *testing.T) {
+	// 大于上限的文件不入缓存（否则 evict 自删导致打开失败），原样返回临时路径
+	old := maxBytes
+	defer func() { setMax(old) }()
+	setMax(1 << 20) // 1MB
+
+	src := filepath.Join(t.TempDir(), "big.bin")
+	os.WriteFile(src, make([]byte, 2<<20), 0o600) // 2MB
+
+	p, err := Finalize("big-key", ".bin", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p != src {
+		t.Fatalf("超限文件应原样返回 src, got %s", p)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("src 应保留: %v", err)
+	}
+	if Has("big-key", ".bin") {
+		t.Fatal("超限文件不应入缓存")
+	}
+}

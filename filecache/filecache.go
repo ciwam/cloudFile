@@ -88,7 +88,12 @@ func Touch(key, ext string) {
 
 // Finalize 下载完成后入缓存：从临时位置挪进缓存目录并做 LRU 清理。
 // src 与目标同盘时是改名（零拷贝）。清理失败不影响结果。
+// 文件大于缓存上限时不入缓存（进了也会被 evict 自删，调用方直接用临时
+// 路径），原样返回 src。
 func Finalize(key, ext, src string) (string, error) {
+	if st, err := os.Stat(src); err == nil && st.Size() > maxBytes {
+		return src, nil
+	}
 	dst := Path(key, ext)
 	if err := os.Rename(src, dst); err != nil {
 		// 跨盘或目标被占：退回复制
