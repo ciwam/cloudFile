@@ -326,10 +326,17 @@ func (a *App) toolbar(c *ui.Context) {
 	})
 }
 
+// cloudDrag 云端栏拖出的值：要上传/下载的云端 vpath 列表。
+type cloudDrag struct{ Paths []string }
+
 // paneView 一侧栏：标题行 + 操作按钮 + 文件表 + 状态行。
+// 整栏是对方的放置目标：本地栏接收云端拖出（下载），云端栏接收本地拖出（上传）
+// 与 Finder 拖入的文件。
 func (a *App) paneView(c *ui.Context, p *pane, title, icon string) {
 	t := c.Theme()
-	ui.Column(c).Grow(1).Fill().MinWidth(360).Border(1, t.Border).Children(func() {
+	col := ui.Column(c).Grow(1).Fill().MinWidth(360).Border(1, t.Border)
+	a.setupDrop(c, p, col)
+	col.Children(func() {
 		// 栏头
 		ui.Row(c).Padding(8, 12).Gap(8).Children(func() {
 			ui.Textf(c, "%s %s", icon, title).Bold()
@@ -424,6 +431,39 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 	sel := p.selected
 	submitted := false
 	state := &ui.ListState{Selected: &sel}
+	// 拖出行：本地栏拖出本地绝对路径（FileData 可直接给 Finder/云端栏），
+	// 云端栏拖出云端 vpath（由本栏或对栏的 Drop 接收）
+	state.DragRows = func(rows []int) any {
+		if len(rows) == 0 {
+			return nil
+		}
+		if p.side == "local" {
+			paths := make([]string, 0, len(rows))
+			for _, r := range rows {
+				if r < n {
+					paths = append(paths, localPath(entries[r].Path))
+				}
+			}
+			return paths
+		}
+		vps := make([]string, 0, len(rows))
+		for _, r := range rows {
+			if r < n {
+				vps = append(vps, entries[r].Path)
+			}
+		}
+		return cloudDrag{Paths: vps}
+	}
+	state.DragLabel = func(rows []int) string {
+		if len(rows) == 0 || rows[0] >= n {
+			return ""
+		}
+		name := entries[rows[0]].Name
+		if len(rows) > 1 {
+			name = fmt.Sprintf("%s 等 %d 项", name, len(rows))
+		}
+		return name
+	}
 	if ui.Table(c, state, cols, n, func(row, col int) {
 		e := entries[row]
 		switch col {
@@ -534,6 +574,85 @@ func searchPlaceholder(side string) string {
 		return "搜索云端文件"
 	}
 	return "搜索本地文件"
+}
+
+// setupDrop 让整栏接收对侧拖出的值。云端栏还接收 Finder 拖入的文件。
+func (a *App) setupDrop(c *ui.Context, p *pane, col ui.Element) {
+	t := c.Theme()
+	highlight := func() {
+		if a.dragOverPane(p) {
+			col.Border(2, t.Accent)
+		}
+	}
+	if p.side == "cloud" {
+		// 接收本地栏拖出的本地绝对路径 → 上传
+		if _, over := ui.DragOver[[]string](col); over {
+			col.Border(2, t.Accent)
+		}
+		highlight()
+		if paths, ok := ui.Drop[[]string](col); ok && len(paths) > 0 {
+			a.uploadLocalPaths(paths)
+		}
+		// 接收 Finder 拖入的文件 → 上传
+		if files := col.DroppedFiles(); len(files) > 0 {
+			a.uploadLocalPaths(files)
+		}
+		if col.FileDragOver() {
+			col.Border(2, t.Accent)
+		}
+		return
+	}
+	// 本地栏：接收云端栏拖出的云端 vpath → 下载到当前本地目录
+	if _, over := ui.DragOver[cloudDrag](col); over {
+		col.Border(2, t.Accent)
+	}
+	highlight()
+	if d, ok := ui.Drop[cloudDrag](col); ok && len(d.Paths) > 0 {
+		a.downloadToPane(d.Paths)
+	}
+}
+
+// dragOverPane 判断是否有拖拽悬停在某一栏上（供两栏互相高亮；简单起见
+// 各栏只响应直接悬停在自己身上的高亮——由 setupDrop 内 DragOver 处理）。
+func (a *App) dragOverPane(p *pane) bool { return false }
+
+// uploadLocalPaths 把一组本地路径加入上传队列（目标为云端栏当前目录）。
+func (a *App) uploadLocalPaths(paths []string) {
+	base := a.cloud.cwd
+	for _, p := range paths {
+		a.uploadPath(p, base, false)
+	}
+	a.showTrans = true // 拖拽传输自动展开进度面板
+	a.win.Invalidate()
+}
+
+// downloadToPane 把云端路径下载到本地栏当前目录。
+func (a *App) downloadToPane(remotePaths []string) {
+	destBase := localPath(a.local.cwd)
+	a.tq.SetFS(a.fs)
+	a.tq.SetOnChange(func() { a.win.Invalidate() })
+	for _, remote := range remotePaths {
+		var info *vfs.Info
+		for i := range a.cloud.entries {
+			if a.cloud.entries[i].Path == remote {
+				info = &a.cloud.entries[i]
+				break
+			}
+		}
+		if info == nil {
+			continue
+		}
+		dest := filepath.Join(destBase, filepath.Base(remote))
+		if info.IsDir {
+			go func(remote string) {
+				a.win.Update(func() { a.downloadTree(remote, destBase); a.showTrans = true })
+			}(remote)
+			continue
+		}
+		a.tq.EnqueueDownload(remote, dest, info.Size)
+	}
+	a.showTrans = true // 拖拽传输自动展开进度面板
+	a.win.Invalidate()
 }
 
 // ---------- 文件操作 ----------
