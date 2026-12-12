@@ -75,6 +75,7 @@ func Run(fs vfs.FS, store *cache.Store) error {
 		cfg = config.Default()
 	}
 	a.cfg = cfg
+	a.wireTransferCallbacks()
 	temp.Cleanup(cfg.TempFileDays) // 启动时清崩溃残留与过期临时文件
 	defer temp.CleanupAll()        // 退出清空
 	mygo.App.WhenReady(func() {
@@ -88,6 +89,28 @@ func Run(fs vfs.FS, store *cache.Store) error {
 		a.verifyDirAsync(".")
 	})
 	return mygo.App.Run()
+}
+
+// wireTransferCallbacks 任务终态回调：上传成功写穿云端缓存并刷新云端栏，
+// 下载成功刷新本地栏（不阻塞传输 goroutine）。
+func (a *App) wireTransferCallbacks() {
+	a.tq.SetOnTaskDone(func(tk transfer.Task) {
+		a.win.Update(func() {
+			switch {
+			case tk.Kind == "upload" && tk.State == transfer.StateDone:
+				// 写穿：上传成功的文件立即进缓存，云端栏马上可见
+				name := filepath.Base(tk.Remote)
+				_ = a.store.Put(context.Background(), vfs.Info{
+					Path: tk.Remote, Name: name, Size: tk.Size, ModTime: time.Now(), ETag: tk.ResultETag,
+				})
+				a.refreshPane(a.cloud)
+			case tk.Kind == "upload":
+				a.refreshPane(a.cloud) // 失败/取消也刷新（可能有部分残留）
+			case tk.Kind == "download" && tk.State == transfer.StateDone:
+				a.refreshPane(a.local)
+			}
+		})
+	})
 }
 
 func logf(format string, args ...any) {

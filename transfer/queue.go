@@ -40,18 +40,20 @@ type Task struct {
 	DeleteAfter bool // 上传成功后删本地副本（批次模式下由批次统一调度）
 	Batch       int  // 所属批次 ID，0 表示无批次
 	StartedAt   time.Time
+	ResultETag  string // 上传完成后的云端 ETag（写穿缓存用）
 }
 
 // Queue 传输队列。
 type Queue struct {
-	mu        sync.Mutex
-	tasks     []*Task
-	nextID    int
-	nextBatch int
-	fs        vfs.FS
-	onChange  func() // 主线程通知（由 app 层设置，已用 win.Update 包装）
-	batchDone map[int]func(failed int)
-	batchSeen map[int]int
+	mu         sync.Mutex
+	tasks      []*Task
+	nextID     int
+	nextBatch  int
+	fs         vfs.FS
+	onChange   func()     // 主线程通知（由 app 层设置，已用 win.Update 包装）
+	onTaskDone func(Task) // 任一任务到终态时回调（app 层写穿缓存/刷新视图）
+	batchDone  map[int]func(failed int)
+	batchSeen  map[int]int
 }
 
 func NewQueue() *Queue { return &Queue{} }
@@ -59,6 +61,27 @@ func NewQueue() *Queue { return &Queue{} }
 func (q *Queue) SetFS(fs vfs.FS) { q.fs = fs }
 
 func (q *Queue) SetOnChange(fn func()) { q.onChange = fn }
+
+// SetOnTaskDone 注册任务终态回调（app 层用它写穿缓存/刷新视图）。
+func (q *Queue) SetOnTaskDone(fn func(Task)) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.onTaskDone = fn
+}
+
+// taskDone 任务到终态时由 runUpload/runDownload 的状态设置路径调用。
+func (q *Queue) taskDone(t *Task) {
+	q.mu.Lock()
+	fn := q.onTaskDone
+	var snapshot Task
+	if fn != nil {
+		snapshot = *t
+	}
+	q.mu.Unlock()
+	if fn != nil {
+		fn(snapshot)
+	}
+}
 
 func (q *Queue) notify() {
 	if q.onChange != nil {
@@ -269,24 +292,29 @@ func (q *Queue) runUpload(t *Task, conflict vfs.Conflict) {
 	if err != nil {
 		if ctx.Err() != nil {
 			q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled })
+			q.taskDone(t)
 			return
 		}
 		q.fail(t.ID, err)
+		q.taskDone(t)
 		return
 	}
 	if info == nil { // skip
 		q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled; t2.Err = "已跳过（云端同名）" })
+		q.taskDone(t)
 		return
 	}
 	// 校验（Put 内部已做大小校验；ETag 可用时云端返回）
 	q.setTask(t.ID, func(t2 *Task) {
 		t2.State = StateVerifying
 		t2.Done = t2.Size
+		t2.ResultETag = info.ETag
 	})
 	q.setTask(t.ID, func(t2 *Task) {
 		t2.State = StateDone
 		t2.Done = t2.Size
 	})
+	q.taskDone(t)
 	// 删除本地副本由批次（checkBatch）统一调度：批次全成功才删，
 	// 单任务 DeleteAfter 在批次外（batch==0）时此处直接删
 	if t.DeleteAfter && t.Batch == 0 {
@@ -306,6 +334,7 @@ func (q *Queue) runDownload(t *Task) {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled })
+			q.taskDone(t)
 			return
 		}
 		n, err := q.downloadOnce(ctx, t)
@@ -314,6 +343,7 @@ func (q *Queue) runDownload(t *Task) {
 		}
 		if err != nil && ctx.Err() != nil {
 			q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled })
+			q.taskDone(t)
 			return
 		}
 		if attempt == maxAttempts {
@@ -321,11 +351,13 @@ func (q *Queue) runDownload(t *Task) {
 				err = fmt.Errorf("下载不完整: 得到 %d / %d 字节（CDN 截断）", n, t.Size)
 			}
 			q.fail(t.ID, err)
+			q.taskDone(t)
 			return
 		}
 		time.Sleep(time.Duration(attempt) * time.Second)
 	}
 	q.setTask(t.ID, func(t2 *Task) { t2.State = StateDone; t2.Done = t2.Size })
+	q.taskDone(t)
 }
 
 // downloadOnce 单次下载尝试，返回写入字节数。
