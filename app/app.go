@@ -629,7 +629,7 @@ func (a *App) paneFiles(c *ui.Context, p *pane) {
 	cols := []ui.TableColumn{
 		{Title: "名称"},
 		{Title: "大小", Width: 80, Align: ui.End},
-		{Title: "修改时间", Width: 130},
+		{Title: "修改时间", Width: 150},
 	}
 	if p.loadErr != "" && p.query == "" {
 		ui.Text(c, "加载失败: "+p.loadErr).TextColor(c.Theme().Danger).Padding(16)
