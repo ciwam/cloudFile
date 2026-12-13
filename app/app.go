@@ -227,14 +227,16 @@ func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName stri
 	}
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:   "cloudFile",
-			Width:   1280,
-			Height:  720,
-			Content: ui.View(a.view),
+			Title:        "cloudFile",
+			Width:        1280,
+			Height:       720,
+			TitleBarStyle: mygo.TitleBarHiddenInset, // 隐藏系统标题栏，红绿灯叠在自绘工具栏上
+			Content:      ui.View(a.view),
 		})
 		a.refreshPane(a.local)
 		a.refreshPane(a.cloud)
 		a.startupCloudSync()
+		a.setupAppMenu()
 	})
 	// 传输中退出确认：拦下第一次退出请求，弹确认框（confirmQuit），用户
 	// 确认"仍要退出"后置 quitConfirmed 再调 Quit——Quit 内部会再触发
@@ -900,72 +902,87 @@ func (a *App) applySelectOnLoad(p *pane, entries []vfs.Info) {
 }
 
 // toolbar 顶部全局工具栏（作用于选中的一侧；简化：云端操作放云端栏头）。
+// 标题栏隐藏后红绿灯窗口控件叠在本栏左侧（bar.Left），先留出空位，五个
+// 面板入口跟在红绿灯后面；本栏是拖拽区：按住可移动窗口，双击最大化/
+// 还原（DragWindow 自带）。
 func (a *App) toolbar(c *ui.Context) {
+	bar := c.TitleBar()
 	ui.Toolbar(c, func() {
+		ui.Box(c).Width(max(bar.Left, 78)).Height(16)
 		// 进度、记录是两个独立面板：panelKind 记录当前显示的面板，
 		// 再次点击同一按钮收起，点另一按钮切换
 		if ui.Button(c.Key("trans-toggle"), "进度").Clicked() {
-			if a.showTrans && a.panelKind == 0 {
-				a.showTrans = false
-			} else {
-				a.panelKind = 0
-				a.showTrans = true
-			}
+			a.showPanel(0)
 		}
 		if ui.Button(c.Key("history-toggle"), "记录").Clicked() {
-			if a.showTrans && a.panelKind == 1 {
-				a.showTrans = false
-			} else {
-				a.panelKind = 1
-				a.showTrans = true
-			}
+			a.showPanel(1)
 		}
 		if ui.Button(c.Key("index-toggle"), "索引").Clicked() {
-			if a.showTrans && a.panelKind == 2 {
-				a.showTrans = false
-			} else {
-				a.panelKind = 2
-				a.showTrans = true
-			}
+			a.showPanel(2)
 		}
 		if ui.Button(c.Key("log-toggle"), "日志").Clicked() {
-			if a.showTrans && a.panelKind == 3 {
-				a.showTrans = false
-			} else {
-				a.panelKind = 3
-				a.showTrans = true
-			}
+			a.showPanel(3)
 		}
 		if ui.Button(c.Key("settings"), "设置").Clicked() {
-			a.mcpPortText = fmt.Sprintf("%d", a.cfg.MCPPort)
-			a.startDirText = a.cfg.LocalStartDir
-			mb := a.cfg.TextPreviewMB
-			if mb <= 0 {
-				mb = 5
-			}
-			a.previewMBText = fmt.Sprintf("%d", mb)
-			days := a.cfg.TempFileDays
-			if days <= 0 {
-				days = 7
-			}
-			a.tempDaysText = fmt.Sprintf("%d", days)
-			up := a.cfg.UploadConcurrency
-			if up <= 0 {
-				up = 3
-			}
-			a.uploadConcText = fmt.Sprintf("%d", up)
-			down := a.cfg.DownloadConcurrency
-			if down <= 0 {
-				down = 3
-			}
-			a.downloadConcText = fmt.Sprintf("%d", down)
-			a.win.Update(func() { a.showMCPSet = true })
+			a.openSettings()
 		}
 		ui.Spacer(c)
 		t := c.Theme()
 		ui.Icon(c, icons.Cloud).Size(14, 14).TextColor(t.TextMuted)
 		ui.Text(c, "本地 ⇄ 云端").FontSize(12).TextColor(t.TextMuted)
-	})
+	}).DragWindow()
+}
+
+// showPanel 切换/收起底部面板（进度、记录、索引、日志共用）。panelKind
+// 记录当前面板，再次点同一按钮收起。主线程（view 构建）调用。
+func (a *App) showPanel(kind int) {
+	if a.showTrans && a.panelKind == kind {
+		a.showTrans = false
+		return
+	}
+	a.panelKind = kind
+	a.showTrans = true
+}
+
+// openSettings 打开设置对话框（预填各输入框当前值）。
+func (a *App) openSettings() {
+	a.mcpPortText = fmt.Sprintf("%d", a.cfg.MCPPort)
+	a.startDirText = a.cfg.LocalStartDir
+	mb := a.cfg.TextPreviewMB
+	if mb <= 0 {
+		mb = 5
+	}
+	a.previewMBText = fmt.Sprintf("%d", mb)
+	days := a.cfg.TempFileDays
+	if days <= 0 {
+		days = 7
+	}
+	a.tempDaysText = fmt.Sprintf("%d", days)
+	up := a.cfg.UploadConcurrency
+	if up <= 0 {
+		up = 3
+	}
+	a.uploadConcText = fmt.Sprintf("%d", up)
+	down := a.cfg.DownloadConcurrency
+	if down <= 0 {
+		down = 3
+	}
+	a.downloadConcText = fmt.Sprintf("%d", down)
+	a.win.Update(func() { a.showMCPSet = true })
+}
+
+// setupAppMenu 系统菜单栏只留应用菜单（File/Edit/View/Window 是 mygo 的
+// 默认菜单，本应用用不到，去掉）。
+func (a *App) setupAppMenu() {
+	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+		{Label: "cloudFile", Submenu: []*mygo.MenuItem{
+			{Role: mygo.RoleAbout, Label: "关于 cloudFile"},
+			mygo.Separator(),
+			{Role: mygo.RoleHide, Label: "隐藏 cloudFile", Accelerator: "CmdOrCtrl+H"},
+			mygo.Separator(),
+			{Role: mygo.RoleQuit, Label: "退出 cloudFile", Accelerator: "CmdOrCtrl+Q"},
+		}},
+	}))
 }
 
 func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
