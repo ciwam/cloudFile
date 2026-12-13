@@ -3,7 +3,6 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -102,9 +101,7 @@ func (a *App) rowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 			a.confirmDeleteLocal = true
 			return
 		}
-		for _, e := range es {
-			a.trashLocalEntry(e)
-		}
+		a.trashLocalEntries(es)
 	}).Icon(icons.MenuTrash).Danger()
 	m.Separator()
 	item("显示简介", func() {
@@ -219,18 +216,33 @@ func (a *App) blankMenuItems(m *ui.Menu, p *pane) {
 
 // trashLocalEntry 把本地条目移入废纸篓并刷新本地栏。
 func (a *App) trashLocalEntry(e vfs.Info) {
-	a.Safego("trashLocalEntry", func() {
-		if err := transfer.TrashLocal(localPath(e.Path)); err != nil {
-			logf("移到废纸篓失败 %s: %v", e.Path, err)
-			if errors.Is(err, os.ErrPermission) {
-				a.win.Update(func() {
-					a.local.loadErr = "没有删除权限（系统设置 → 隐私与安全性 → 文件与文件夹）"
-				})
+	a.trashLocalEntries([]vfs.Info{e})
+}
+
+// trashLocalEntries 批量移入废纸篓（串行避免与 Finder 竞态），完成后
+// 统一刷新本地栏；任一失败在状态行汇总提示（此前逐个 goroutine 无
+// 汇总，多选部分失败界面毫无提示）。
+func (a *App) trashLocalEntries(es []vfs.Info) {
+	a.Safego("trashLocalEntries", func() {
+		var failed []string
+		for _, e := range es {
+			if err := transfer.TrashLocal(localPath(e.Path)); err != nil {
+				logf("移到废纸篓失败 %s: %v", e.Path, err)
+				failed = append(failed, e.Name)
+				continue
 			}
-			return
+			logf("[废纸篓] %s", e.Path)
 		}
-		logf("[废纸篓] %s", e.Path)
-		a.win.Update(func() { a.refreshPane(a.local) })
+		a.win.Update(func() {
+			a.refreshPane(a.local)
+			if len(failed) > 0 {
+				msg := fmt.Sprintf("%d 个文件移到废纸篓失败（可能没有删除权限），其余已删除", len(failed))
+				if len(failed) == len(es) {
+					msg = "没有删除权限，文件未删除（系统设置 → 隐私与安全性 → 文件与文件夹）"
+				}
+				a.local.loadErr = msg
+			}
+		})
 	})
 }
 

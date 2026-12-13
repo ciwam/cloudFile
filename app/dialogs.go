@@ -156,11 +156,10 @@ func (a *App) dialogs(c *ui.Context) {
 		}
 		a.dialogActions(c, "移到废纸篓", func() {
 			a.confirmDeleteLocal = false
-			for _, e := range a.deleteLocalPaths {
-				a.trashLocalEntry(e)
-			}
+			paths := a.deleteLocalPaths
 			a.deleteLocalPaths = nil
 			logf("[menu] 确认移到废纸篓 %d 项", n)
+			a.trashLocalEntries(paths)
 		}, func() {
 			a.confirmDeleteLocal = false
 			a.deleteLocalPaths = nil
