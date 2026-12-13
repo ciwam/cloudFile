@@ -65,9 +65,21 @@ func TestUploadResidueCleanup(t *testing.T) {
 	// Rename 语义：失败后应清理半截残留
 	tk := q.EnqueueUploadBatch(os_src, "residue.bin", 1000, vfs.ConflictRename, false, 0)
 	waitTerminal(t, q, tk.ID)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fs.mu.Lock()
+		n := len(fs.deletes)
+		fs.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	fs.mu.Lock()
 	if len(fs.deletes) != 1 || fs.deletes[0] != "residue.bin" {
 		t.Fatalf("Rename 语义应清理残留, deletes=%v", fs.deletes)
 	}
+	fs.mu.Unlock()
 
 	// Overwrite 语义：不动云端（可能覆盖用户原文件）
 	fs.deletes = nil

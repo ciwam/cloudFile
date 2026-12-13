@@ -384,6 +384,14 @@ func (q *Queue) setTask(id int, fn func(*Task)) {
 }
 
 func (q *Queue) runUpload(t *Task, conflict vfs.Conflict) {
+	// Pending 期间被取消：拿到许可后看到已取消，直接退出不执行
+	q.mu.Lock()
+	if t.State == StateCanceled {
+		q.mu.Unlock()
+		return
+	}
+	q.mu.Unlock()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	q.setTask(t.ID, func(t2 *Task) {
 		t2.State = StateRunning
@@ -447,6 +455,13 @@ func (q *Queue) runUpload(t *Task, conflict vfs.Conflict) {
 }
 
 func (q *Queue) runDownload(t *Task) {
+	q.mu.Lock()
+	if t.State == StateCanceled {
+		q.mu.Unlock()
+		return
+	}
+	q.mu.Unlock()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	q.setTask(t.ID, func(t2 *Task) {
 		t2.State = StateRunning
@@ -581,19 +596,73 @@ func (q *Queue) taskSizeOf(remote string) int64 {
 	return -1
 }
 
-// Cancel 取消任务。
+// Cancel 取消任务。Running 上下文取消；Pending（还没拿到并发许可）直接
+// 标记取消——runUpload/runDownload 拿到许可后看到已取消即退出，不用等
+// 真正开始。
 func (q *Queue) Cancel(id int) {
 	q.mu.Lock()
-	var cancel context.CancelFunc
 	for _, t := range q.tasks {
-		if t.ID == id && t.Cancel != nil {
-			cancel = t.Cancel
-			break
+		if t.ID != id {
+			continue
 		}
+		switch {
+		case t.State == StatePending:
+			t.State = StateCanceled
+			t.Err = "已取消"
+			q.mu.Unlock()
+			go func(t *Task) {
+				q.taskDone(t)
+				if t.Batch > 0 {
+					q.checkBatch(t.Batch)
+				}
+			}(t)
+			q.notify()
+			return
+		case t.Cancel != nil:
+			cancel := t.Cancel
+			q.mu.Unlock()
+			cancel()
+			return
+		}
+		q.mu.Unlock()
+		return
 	}
 	q.mu.Unlock()
-	if cancel != nil {
-		cancel()
+}
+
+// CancelBatch 取消整批：Pending 的直接取消，Running 的逐个 ctx 取消。
+func (q *Queue) CancelBatch(batch int) {
+	q.mu.Lock()
+	var cancels []context.CancelFunc
+	var pendings []*Task
+	for _, t := range q.tasks {
+		if t.Batch != batch {
+			continue
+		}
+		switch {
+		case t.State == StatePending:
+			pendings = append(pendings, t)
+		case t.Cancel != nil:
+			cancels = append(cancels, t.Cancel)
+		}
+	}
+	for _, t := range pendings {
+		t.State = StateCanceled
+		t.Err = "已取消"
+	}
+	q.mu.Unlock()
+	for _, t := range pendings {
+		tt := t
+		go func() {
+			q.taskDone(tt)
+			q.checkBatch(batch)
+		}()
+	}
+	for _, c := range cancels {
+		c()
+	}
+	if len(pendings) > 0 || len(cancels) > 0 {
+		q.notify()
 	}
 }
 

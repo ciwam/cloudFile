@@ -66,7 +66,45 @@ func (a *App) transferPanel(c *ui.Context) {
 		}
 		// 进度 Tab 专属操作
 		if active > 0 {
-			ui.Row(c).Padding(0, 14, 8, 8).Justify(ui.End).Children(func() {
+			ui.Row(c).Padding(0, 14, 8, 8).Gap(8).Justify(ui.End).Children(func() {
+				// 全部取消：按批次归并，Running 的逐个取消、Pending 的直接停
+				batches := map[int]bool{}
+				hasLoose := false
+				for _, tk := range sorted {
+					switch tk.State {
+					case transfer.StateRunning, transfer.StatePending, transfer.StateVerifying:
+						if tk.Batch > 0 {
+							batches[tk.Batch] = true
+						} else {
+							hasLoose = true
+						}
+					}
+				}
+				if len(batches) > 0 || hasLoose {
+					if ui.Button(c.Key("cancel-all"), "全部取消").Clicked() {
+						loose := 0
+						for _, tk := range sorted {
+							if tk.Batch == 0 {
+								switch tk.State {
+								case transfer.StateRunning, transfer.StatePending, transfer.StateVerifying:
+									loose++
+								}
+							}
+						}
+						logf("[队列] 用户取消全部传输（%d 批 %d 个散任务）", len(batches), loose)
+						for b := range batches {
+							a.tq.CancelBatch(b)
+						}
+						for _, tk := range sorted {
+							if tk.Batch == 0 {
+								switch tk.State {
+								case transfer.StateRunning, transfer.StatePending, transfer.StateVerifying:
+									a.tq.Cancel(tk.ID)
+								}
+							}
+						}
+					}
+				}
 				if ui.Button(c.Key("clear"), "清除已完成").Clicked() {
 					a.tq.ClearFinished()
 				}
