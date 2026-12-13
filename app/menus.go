@@ -96,6 +96,12 @@ func (a *App) rowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 		item("重命名…", func() { a.renameMode, a.renameSide, a.renameName = true, "local", es[0].Name }).Icon(icons.MenuEdit)
 	}
 	item("移到废纸篓", func() {
+		// 配置 ConfirmDelete 开启（默认）时先确认；关闭则直接删
+		if a.cfg.ConfirmDelete {
+			a.deleteLocalPaths = append([]vfs.Info{}, es...)
+			a.confirmDeleteLocal = true
+			return
+		}
 		for _, e := range es {
 			a.trashLocalEntry(e)
 		}

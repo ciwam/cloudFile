@@ -145,6 +145,27 @@ func (a *App) dialogs(c *ui.Context) {
 			a.deleteCloudPaths = nil
 		})
 	})
+	// 本地删除确认（配置 ConfirmDelete；进废纸篓可恢复，语气比云端轻）
+	ui.Modal(c, &a.confirmDeleteLocal, func() {
+		a.dialogTitle(c, "移到废纸篓？")
+		n := len(a.deleteLocalPaths)
+		if n == 1 {
+			ui.Textf(c, "将把 %s 移到废纸篓。", a.deleteLocalPaths[0].Path).Wrap()
+		} else {
+			ui.Textf(c, "将把选中的 %d 项移到废纸篓。", n).Wrap()
+		}
+		a.dialogActions(c, "移到废纸篓", func() {
+			a.confirmDeleteLocal = false
+			for _, e := range a.deleteLocalPaths {
+				a.trashLocalEntry(e)
+			}
+			a.deleteLocalPaths = nil
+			logf("[menu] 确认移到废纸篓 %d 项", n)
+		}, func() {
+			a.confirmDeleteLocal = false
+			a.deleteLocalPaths = nil
+		})
+	})
 	// 传输中退出确认：OnBeforeQuit 拦下后弹；"仍要退出"置标志再 Quit
 	ui.Modal(c, &a.confirmQuit, func() {
 		t := c.Theme()
@@ -233,6 +254,16 @@ func (a *App) dialogs(c *ui.Context) {
 					})
 					a.settingsRow(c, "文本预览大小上限 (MB)", "空格预览文本/代码文件的最大体积，超过只提示不预览。", func() {
 						ui.TextInput(c, &a.previewMBText).Width(80)
+					})
+					a.settingsSection(c, "删除与副本")
+					a.settingsRow(c, "删除本地文件前确认", "关闭后点「移到废纸篓」直接删（仍可从废纸篓恢复）。云端删除始终确认。", func() {
+						ui.Switch(c, &a.cfg.ConfirmDelete)
+					})
+					a.settingsRow(c, "上传后删除本地副本", "开启后，普通上传（拖放/菜单）也走批次语义：全部成功才把本地副本移入废纸篓，任一失败全保留。", func() {
+						ui.Switch(c, &a.cfg.DeleteAfterUpload)
+					})
+					a.settingsRow(c, "临时文件保留天数", "打开/预览云端文件的临时副本保留天数，超期下次启动清理。", func() {
+						ui.TextInput(c, &a.tempDaysText).Width(80)
 					})
 					a.settingsSection(c, "扩展 · AI")
 					a.settingsRow(c, "通过 MCP 连接的代理", "开启后，AI 代理可以通过本地 MCP 接口浏览和传输文件。", func() {

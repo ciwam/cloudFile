@@ -64,6 +64,8 @@ type App struct {
 	confirmMigrate     bool
 	migratePaths       []string // 待下载的云端路径（多选时可多个）
 	confirmDeleteCloud bool     // 云端删除确认框（WebDAV 删除即永久丢失）
+	confirmDeleteLocal bool     // 本地删除确认框（配置 ConfirmDelete 开启时）
+	deleteLocalPaths   []vfs.Info
 	deleteCloudPaths   []vfs.Info
 	confirmQuit        bool // 传输中退出确认框（OnBeforeQuit 拦下后弹）
 	quitPendingCount   int  // 确认框显示的任务数
@@ -97,6 +99,7 @@ type App struct {
 	mcpPortText   string // 端口输入框草稿
 	startDirText  string // 本地启动目录输入框草稿
 	previewMBText string // 文本预览上限输入框草稿（MB）
+	tempDaysText  string // 临时文件保留天数输入框草稿
 
 	// 123 盘 LIST 最终一致性：刚删除的条目会瞬时残留在结果里、刚创建的可能
 	// 短暂缺失（实测抖动窗口可达数秒，且各次 PROPFIND 结果不一致）。
@@ -345,14 +348,21 @@ func (a *App) saveMCPSettings() {
 		mb = 5
 	}
 	a.cfg.TextPreviewMB = mb
+	days := 0
+	_, _ = fmt.Sscanf(strings.TrimSpace(a.tempDaysText), "%d", &days)
+	if days <= 0 || days > 365 {
+		days = 7
+	}
+	a.cfg.TempFileDays = days
 	if err := a.mcpSrv.SetEnabled(a.cfg.MCPEnabled, port); err != nil {
 		logf("MCP 应用设置失败: %v", err)
 	}
 	if err := a.cfg.Save(); err != nil {
 		logf("配置保存失败: %v", err)
 	} else {
-		logf("[设置] 已保存 启动目录=%q MCP=%v 端口=%d 预览上限=%dMB 校验范围=%s",
-			a.cfg.LocalStartDir, a.cfg.MCPEnabled, a.cfg.MCPPort, a.cfg.TextPreviewMB, a.cfg.VerifyMode)
+		logf("[设置] 已保存 启动目录=%q MCP=%v 端口=%d 预览上限=%dMB 校验范围=%s 删本地=%v 确认删除=%v 临时天数=%d",
+			a.cfg.LocalStartDir, a.cfg.MCPEnabled, a.cfg.MCPPort, a.cfg.TextPreviewMB, a.cfg.VerifyMode,
+			a.cfg.DeleteAfterUpload, a.cfg.ConfirmDelete, a.cfg.TempFileDays)
 	}
 	a.showMCPSet = false
 	// 启动目录立即生效：目录存在才切，并清空选择回到顶部
@@ -777,6 +787,11 @@ func (a *App) toolbar(c *ui.Context) {
 				mb = 5
 			}
 			a.previewMBText = fmt.Sprintf("%d", mb)
+			days := a.cfg.TempFileDays
+			if days <= 0 {
+				days = 7
+			}
+			a.tempDaysText = fmt.Sprintf("%d", days)
 			a.win.Update(func() { a.showMCPSet = true })
 		}
 		ui.Spacer(c)

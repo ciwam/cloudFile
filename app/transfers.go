@@ -20,11 +20,29 @@ import (
 func (a *App) uploadLocalPaths(paths []string) {
 	logf("[拖放] 上传 %d 项 → %s", len(paths), a.cloud.cwd)
 	base := a.cloud.cwd
+	// 配置 DeleteAfterUpload 开启时，普通上传（拖放/菜单）也走
+	// "上传后删本地"批次语义：全部成功才删，任一失败全保留
+	if a.cfg.DeleteAfterUpload {
+		batch := a.tq.NextBatchID()
+		a.showTrans = true
+		a.uploadAndDeleteAwaitPaths(batch, paths, base)
+		a.win.Invalidate()
+		return
+	}
 	for _, p := range paths {
 		a.uploadPath(p, base, false)
 	}
 	a.showTrans = true // 拖拽传输自动展开进度面板
 	a.win.Invalidate()
+}
+
+// uploadAndDeleteAwaitPaths 确认框路径的复用：登记批次回调后逐个入队。
+func (a *App) uploadAndDeleteAwaitPaths(batch int, paths []string, base string) {
+	pending := append([]string{}, paths...)
+	for _, p := range pending {
+		a.uploadPathBatch(p, base, batch, true)
+	}
+	a.uploadAndDeleteAwait(batch, pending)
 }
 
 // downloadToPane 把云端路径下载到本地栏当前目录。
