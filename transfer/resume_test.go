@@ -266,3 +266,62 @@ func TestDownloadResumeNoSecondPass(t *testing.T) {
 		t.Fatal("不应产生改名副本")
 	}
 }
+
+// TestStallWatchdog 连接停滞看门狗：Done 长时间无增长的任务被取消，
+// 正常推进（或已终态）的任务不受影响。
+func TestStallWatchdog(t *testing.T) {
+	origTimeout, origSample := stallTimeout, stallSample
+	stallTimeout, stallSample = 60*time.Millisecond, func() time.Duration { return 20 * time.Millisecond }
+	defer func() { stallTimeout, stallSample = origTimeout, origSample }()
+
+	q := NewQueue()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q.mu.Lock()
+	q.nextID = 1
+	tk := &Task{ID: 1, Kind: "download", State: StateRunning, Done: 0}
+	q.tasks = append(q.tasks, tk)
+	q.mu.Unlock()
+	go q.watchStall(1, cancel)
+
+	// Done 恒 0：阈值后应被取消
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("停滞任务应在阈值后被取消")
+	}
+
+	// 推进中的任务不被取消
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	q.mu.Lock()
+	q.nextID = 2
+	tk2 := &Task{ID: 2, Kind: "download", State: StateRunning, Done: 0}
+	q.tasks = append(q.tasks, tk2)
+	q.mu.Unlock()
+	go q.watchStall(2, cancel2)
+	for i := 1; i <= 8; i++ {
+		time.Sleep(20 * time.Millisecond)
+		q.setTask(2, func(t2 *Task) { t2.Done += 1 })
+	}
+	if ctx2.Err() != nil {
+		t.Fatal("有进展的任务不应被取消")
+	}
+
+	// 终态任务立即退出监视
+	q.mu.Lock()
+	tk2.State = StateDone
+	q.mu.Unlock()
+	done := make(chan struct{})
+	go func() { q.watchStall(2, cancel2); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("终态任务应立即退出监视")
+	}
+}

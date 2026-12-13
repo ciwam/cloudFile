@@ -434,6 +434,7 @@ func (q *Queue) runUpload(t *Task, conflict vfs.Conflict) {
 		t2.Cancel = cancel
 		t2.StartedAt = time.Now()
 	})
+	go q.watchStall(t.ID, cancel)
 
 	f, err := os.Open(t.Local)
 	if err != nil {
@@ -504,6 +505,7 @@ func (q *Queue) runDownload(t *Task) {
 		t2.Cancel = cancel
 		t2.StartedAt = time.Now()
 	})
+	go q.watchStall(t.ID, cancel)
 	// 123 盘 CDN 实测：连接可能提前 EOF（截断）。downloadOnce 写满才
 	// 落盘改名，err==nil 即已完整；err 非 nil 时重试（续传从断点继续）
 	const maxAttempts = 3
@@ -651,6 +653,52 @@ func uniqueLocalPath(path string) string {
 
 func (q *Queue) fail(id int, err error) {
 	q.setTask(id, func(t *Task) { t.State = StateFailed; t.Err = err.Error() })
+}
+
+// stallTimeout 传输停滞看门狗：Done 字节持续这么久无增长视为连接停滞
+//（不断开也不出数据），任务置失败。慢但活跃的传输不受影响（只要在
+// 动就重置计时）。设 90s：CDN 偶发慢速段 + 校验间隙不误伤。
+var (
+	stallTimeout = 90 * time.Second
+	stallSample  = func() time.Duration { return 10 * time.Second } // 测试可缩
+)
+
+// watchStall 看门狗 goroutine：每 10s 采样任务 Done，连续 limit 个采样
+// 点无增长则判定连接停滞，取消任务（ctx 取消让 run 以失败收尾）。
+// 刚入队未开始跑的任务不算（State 未到 Running 直接退出等下一轮）。
+func (q *Queue) watchStall(id int, cancel context.CancelFunc) {
+	sample, limit := stallSample(), int(stallTimeout/stallSample())
+	last, idle := int64(-1), 0
+	for {
+		time.Sleep(sample)
+		q.mu.Lock()
+		var done int64
+		running := false
+		for _, t := range q.tasks {
+			if t.ID == id {
+				done = t.Done
+				switch t.State {
+				case StateRunning, StateVerifying:
+					running = true
+				}
+				break
+			}
+		}
+		q.mu.Unlock()
+		if !running {
+			return // 已终态或尚未开跑
+		}
+		if done != last {
+			last, idle = done, 0
+			continue
+		}
+		idle++
+		if idle >= limit {
+			logf("[队列] #%d 超过 %v 无进展，判定连接停滞，取消", id, stallTimeout)
+			cancel()
+			return
+		}
+	}
 }
 
 // cleanupRemote 上传失败/取消后删除云端残留（不完整文件）。只在非
