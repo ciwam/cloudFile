@@ -4,6 +4,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,6 +116,11 @@ func (a *App) loadLocal(dir string) ([]vfs.Info, error) {
 	d := localPath(dir)
 	items, err := os.ReadDir(d)
 	if err != nil {
+		// macOS TCC：访问桌面/文稿/下载等受保护目录被拒时，给可操作的
+		// 提示而不是裸的 "operation not permitted"
+		if errors.Is(err, os.ErrPermission) {
+			return nil, fmt.Errorf("没有访问该目录的权限（系统设置 → 隐私与安全性 → 文件与文件夹，允许本应用访问）")
+		}
 		return nil, err
 	}
 	var out []vfs.Info

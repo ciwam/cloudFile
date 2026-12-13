@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -215,6 +216,11 @@ func (a *App) trashLocalEntry(e vfs.Info) {
 	a.Safego("trashLocalEntry", func() {
 		if err := transfer.TrashLocal(localPath(e.Path)); err != nil {
 			logf("移到废纸篓失败 %s: %v", e.Path, err)
+			if errors.Is(err, os.ErrPermission) {
+				a.win.Update(func() {
+					a.local.loadErr = "没有删除权限（系统设置 → 隐私与安全性 → 文件与文件夹）"
+				})
+			}
 			return
 		}
 		logf("[废纸篓] %s", e.Path)
