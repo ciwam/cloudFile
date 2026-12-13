@@ -243,6 +243,7 @@ func (a *App) applyRename() {
 	if name == "" || name == filepath.Base(a.renamePath()) {
 		return
 	}
+	name = vfs.SafeName(name)
 	switch a.renameSide {
 	case "local":
 		old := a.local.selPath

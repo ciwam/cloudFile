@@ -136,6 +136,7 @@ func (a *App) createDir() {
 	if name == "" {
 		return
 	}
+	name = vfs.SafeName(name)
 	if side == "local" {
 		dir := a.local.cwd
 		target := filepath.Join(localPath(dir), name)
@@ -297,7 +298,7 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 		logf("[上传] 跳过符号链接 %s（不跟随，防泄漏与循环）", localPath)
 		return
 	}
-	name := filepath.Base(localPath)
+	name := vfs.SafeName(filepath.Base(localPath))
 	remote := name
 	if remoteBase != "." {
 		remote = remoteBase + "/" + name
