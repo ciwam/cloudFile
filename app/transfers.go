@@ -45,8 +45,14 @@ func (a *App) downloadToPane(remotePaths []string) {
 		dest := filepath.Join(destBase, filepath.Base(remote))
 		if info.IsDir {
 			go func(remote string) {
-				// 目录下载落在 destBase/目录名 下，与单文件的 dest 布局一致
-				a.win.Update(func() { a.downloadTree(remote, filepath.Join(destBase, filepath.Base(remote))); a.showTrans = true })
+				// 遍历是网络操作，不放 win.Update 里同步跑（会阻塞主线程）；
+				// 入队动作本身需要主线程，递归完成后统一投递
+				ids := a.downloadTree(remote, filepath.Join(destBase, filepath.Base(remote)))
+				a.win.Update(func() {
+					if len(ids) > 0 {
+						a.showTrans = true
+					}
+				})
 			}(remote)
 			continue
 		}
@@ -335,13 +341,20 @@ func (a *App) startMigrate(delRemote bool) {
 			return
 		}
 		logf("[下载] 开始 %d 项 → %s 删云端=%v", len(remotes), dests[0], delRemote)
-		var ids []int
-		win.Update(func() {
-			for _, remote := range remotes {
-				ids = append(ids, a.downloadTree(remote, filepath.Join(dests[0], filepath.Base(remote)))...)
-			}
-			a.showTrans = true
-		})
+		// 遍历是网络操作（fs.List），不放 win.Update 里同步跑；
+		// 入队经 win.Update 投递，回迁删除在全部入队后启动
+		idsCh := make(chan []int, 1)
+		go func() {
+			var ids []int
+			a.win.Update(func() {
+				for _, remote := range remotes {
+					ids = append(ids, a.downloadTree(remote, filepath.Join(dests[0], filepath.Base(remote)))...)
+				}
+				a.showTrans = true
+			})
+			idsCh <- ids
+		}()
+		ids := <-idsCh
 		if delRemote {
 			go func() {
 				deadline := time.Now().Add(2 * time.Hour)
