@@ -318,6 +318,17 @@ func (a *App) dialogs(c *ui.Context) {
 						a.settingsRow(c, "端口", "MCP 服务监听的本地端口（仅 127.0.0.1）。", func() {
 							ui.TextInput(c, &a.mcpPortText).Width(120)
 						})
+						a.settingsRow(c, "连接令牌", "客户端配置一次即可，重启应用不失效。泄露时重新生成（旧令牌立即失效，客户端需更新）。", func() {
+							ui.Text(c, a.mcpTokenDisplay()).FontSize(11).TextColor(t.TextMuted).SingleLine()
+							if ui.Button(c.Key("mcp-copy"), "复制").Clicked() {
+								c.WriteClipboard(a.mcpSrv.Token())
+							}
+							if ui.Button(c.Key("mcp-rotate"), "重新生成").Clicked() {
+								if tok, err := a.rotateMCPToken(); err == nil {
+									c.WriteClipboard(tok)
+								}
+							}
+						})
 					}
 					ui.Row(c).Gap(8).Justify(ui.End).Padding(12, 0, 0, 0).Children(func() {
 						if ui.Button(c, "取消").Clicked() {

@@ -50,8 +50,43 @@ func TokenPath() string {
 	return filepath.Join(p, "mcp-token")
 }
 
-// newToken 生成每次启动唯一的会话令牌并写入 TokenPath。
-func newToken() (string, error) {
+// loadToken 读持久化令牌；无文件或内容非法（非 hex、长度不对）返回空。
+func loadToken() string {
+	b, err := os.ReadFile(TokenPath())
+	if err != nil {
+		return ""
+	}
+	tok := strings.TrimSpace(string(b))
+	if len(tok) != 48 { // 24 字节 hex
+		return ""
+	}
+	for _, c := range tok {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return ""
+		}
+	}
+	return tok
+}
+
+// ensureToken 取持久化令牌，没有则生成一个并落盘。令牌跨启动稳定——
+// AI 客户端配置一次即可，不随应用重启失效；用户可在设置面板主动轮换。
+func ensureToken() (string, error) {
+	if tok := loadToken(); tok != "" {
+		return tok, nil
+	}
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(b)
+	if err := os.WriteFile(TokenPath(), []byte(tok), 0o600); err != nil {
+		return "", err
+	}
+	return tok, nil
+}
+
+// RotateToken 生成新令牌并覆盖旧文件（设置面板"重新生成令牌"用）。
+func RotateToken() (string, error) {
 	b := make([]byte, 24)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
@@ -80,7 +115,7 @@ func (s *Server) SetEnabled(enabled bool, port int) error {
 }
 
 func (s *Server) start(port int) error {
-	tok, err := newToken()
+	tok, err := ensureToken()
 	if err != nil {
 		return fmt.Errorf("生成 MCP 会话令牌: %w", err)
 	}
@@ -119,11 +154,24 @@ func (s *Server) Stop() error {
 	return nil
 }
 
-// Token 当前会话令牌（启动时写入 TokenPath）。
+// Token 当前会话令牌（持久化，跨启动稳定；重新生成用 RotateAndApply）。
 func (s *Server) Token() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.token
+}
+
+// RotateAndApply 生成新令牌并立即生效（旧会话全部失效，客户端需更新配置）。
+func (s *Server) RotateAndApply() (string, error) {
+	tok, err := RotateToken()
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	s.token = tok
+	s.sessions = map[string]bool{}
+	s.mu.Unlock()
+	return tok, nil
 }
 
 // jsonrpc 请求/响应结构。

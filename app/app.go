@@ -392,6 +392,31 @@ func (a *App) wireMCP(cfg *config.Config) {
 	}
 }
 
+// mcpTokenDisplay 设置面板展示的令牌：完整的太长，显示前 8 位 + 省略号
+// （复制按钮给完整值）。
+func (a *App) mcpTokenDisplay() string {
+	tok := a.mcpSrv.Token()
+	if tok == "" {
+		return "（未启动）"
+	}
+	if len(tok) > 12 {
+		return tok[:12] + "…"
+	}
+	return tok
+}
+
+// rotateMCPToken 用户主动轮换 MCP 令牌：立即生效。新值经剪贴板交付
+// （在按钮点击处用 c.WriteClipboard 完成，见 dialogs.go）。
+func (a *App) rotateMCPToken() (string, error) {
+	tok, err := a.mcpSrv.RotateAndApply()
+	if err != nil {
+		logf("[MCP] 令牌轮换失败: %v", err)
+		return "", err
+	}
+	logf("[MCP] 令牌已重新生成（旧会话失效）")
+	return tok, nil
+}
+
 func (a *App) saveMCPSettings() {
 	port := 0
 	_, _ = fmt.Sscanf(strings.TrimSpace(a.mcpPortText), "%d", &port)
