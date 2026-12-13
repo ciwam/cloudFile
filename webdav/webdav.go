@@ -332,7 +332,16 @@ func parseHref(href string, propstats []struct {
 			isDir = true
 		}
 		size = ps.Prop.GetContentLength
-		etag = strings.Trim(ps.Prop.GetETag, `"`)
+		// ETag 规范化：剥两端引号存 opaque 值；弱 ETag（W/"..."）先剥
+		// W/ 前缀再剥引号，然后统一加回 W/——Trim 引号会把弱 ETag 的
+		// 尾引号剥掉（首字符是 W 剥不到），直接 Trim 得到畸形值
+		raw := ps.Prop.GetETag
+		weak := strings.HasPrefix(raw, `W/`) || strings.HasPrefix(raw, `w/`)
+		raw = strings.TrimPrefix(strings.TrimPrefix(raw, `W/`), `w/`)
+		etag = strings.Trim(raw, `"`)
+		if weak {
+			etag = "W/" + etag
+		}
 		if ps.Prop.GetLastModified != "" {
 			modTime, _ = http.ParseTime(ps.Prop.GetLastModified)
 		}
@@ -527,7 +536,13 @@ func (f *FS) Put(ctx context.Context, path string, r io.Reader, size int64, conf
 	// 只对遵守条件请求的其他 WebDAV 后端生效；123 盘上的覆盖校验靠下方
 	// If-None-Match 探测与 ETag 回读比对兜底。ETag 不可用时退回无条件写。
 	if conflict == vfs.ConflictOverwrite && existingETag != "" {
-		req.Header.Set("If-Match", `"`+existingETag+`"`)
+		// 重建规范形态：弱 ETag 前缀 W/，opaque 值统一加引号
+		w := ""
+		v := strings.TrimPrefix(existingETag, "W/")
+		if v != existingETag {
+			w = "W/"
+		}
+		req.Header.Set("If-Match", w+`"`+v+`"`)
 	}
 	resp, err := f.http.Do(req)
 	if err != nil {

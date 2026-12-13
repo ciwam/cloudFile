@@ -214,3 +214,26 @@ func TestPutOverwriteEtagMismatchSurfaces(t *testing.T) {
 		t.Fatalf("错误信息应说明原因, got %v", err)
 	}
 }
+
+// TestPutOverwriteWeakETag：弱 ETag（W/"..."）重建 If-Match 必须保留
+// W/ 前缀且 opaque 值加引号，不得拼出畸形头。
+func TestPutOverwriteWeakETag(t *testing.T) {
+	var gotIfMatch string
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.WriteHeader(207)
+			io.WriteString(w, `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/webdav/f.txt</d:href><d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength><d:resourcetype/><d:getetag>W/"weak-1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`)
+		case "PUT":
+			gotIfMatch = r.Header.Get("If-Match")
+			w.WriteHeader(201)
+		}
+	})
+	fs.Put(context.Background(), "f.txt", strings.NewReader("abc"), 3, vfs.ConflictOverwrite)
+	if gotIfMatch != `W/"weak-1"` {
+		t.Fatalf("弱 ETag 的 If-Match 应为 W/\"weak-1\", got %q", gotIfMatch)
+	}
+}
