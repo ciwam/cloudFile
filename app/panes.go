@@ -542,11 +542,13 @@ func (a *App) setupDrop(c *ui.Context, p *pane, col ui.Element) {
 		if paths, ok := ui.Drop[[]string](col); ok && len(paths) > 0 {
 			a.uploadLocalPaths(paths)
 		}
-		// 接收 Finder 拖入的文件 → 上传
+		// 接收 Finder 拖入的文件 → 上传。本应用自己拖出期间不高亮：
+		// self-drag 也会触发 FileDragOver 且拖拽结束不一定有 Leave 事件
+		//（AppKit 对 draggingExited 的回调不可靠），高亮会卡住
 		if files := col.DroppedFiles(); len(files) > 0 {
 			a.uploadLocalPaths(files)
 		}
-		if col.FileDragOver() {
+		if col.FileDragOver() && !a.selfDragOut {
 			col.Border(2, t.Accent)
 		}
 		return
@@ -575,6 +577,10 @@ const cloudDragLimit = 20 << 20
 // 右键下载是兜底路径。临时文件由 temp.Cleanup 按天回收。
 func (a *App) setupCloudDragOut(c *ui.Context, cell ui.Element, e vfs.Info) {
 	cell.DragDataFrom(func() transfer.Data {
+		// 本应用发起的原生拖出：AppKit 对 self-drag 不一定回调
+		// draggingExited，云端栏的 FileDragOver 高亮会卡住——期间跳过高亮，
+		// 拖拽结束（含取消）的 Done 回调清除
+		a.selfDragOut = true
 		logf("[拖出] %s size=%d", e.Path, e.Size)
 		if e.Size > cloudDragLimit {
 			logf("[拖出] %s 超过 20MB，请用右键下载", e.Path)
@@ -624,5 +630,10 @@ func (a *App) setupCloudDragOut(c *ui.Context, cell ui.Element, e vfs.Info) {
 			return transfer.Data{}
 		}
 		return fd
+	}, transfer.DragOptions{
+		Done: func(transfer.Result) {
+			a.selfDragOut = false
+			a.win.Invalidate() // 立即重绘清掉可能残留的高亮
+		},
 	})
 }

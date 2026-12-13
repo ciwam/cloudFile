@@ -78,6 +78,10 @@ type App struct {
 	// 避免悬浮行与蓝色选中行混淆。鼠标在表上移动即退出。
 	kbNav bool
 
+	// selfDragOut 本应用正在向外拖出云端文件（AppKit 对 self-drag 不一定
+	// 回调 draggingExited，期间跳过云端栏的 FileDragOver 接收高亮防卡住）
+	selfDragOut bool
+
 	// dirSizes 文件夹递归大小缓存（键 = side + "/" + path），表格大小
 	// 列与空格预览共用。正在统计的目录记 -1 防止重复发起。
 	dirSizes map[string]int64
