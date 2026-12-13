@@ -350,6 +350,7 @@ func (a *App) navigatePane(p *pane, dir string) {
 	p.cwd = dir
 	logf("[导航] %s %s → %s", p.side, from, dir)
 	p.query = ""
+	p.searching = false // 搜索中导航走：复位状态，旧搜索结果到达时 query 不匹配会被丢弃
 	p.selected, p.selPath = -1, ""
 	p.chosen.Clear()
 	p.tableState = nil // 新目录：重建表状态，滚动回顶部
@@ -392,7 +393,13 @@ func (a *App) searchPane(p *pane) {
 			if p.query == q {
 				p.results = hits
 				p.searching = false
+				return
 			}
+			// 搜索期间用户改了关键词：旧结果作废，立即按新词重搜——
+			// 否则 searching 永远不复位，该栏搜索卡死
+			p.results = nil
+			p.searching = true
+			a.searchPane(p)
 		})
 	}()
 }
