@@ -262,8 +262,15 @@ func (a *App) dialogs(c *ui.Context) {
 					a.settingsRow(c, "上传后删除本地副本", "开启后，普通上传（拖放/菜单）也走批次语义：全部成功才把本地副本移入废纸篓，任一失败全保留。", func() {
 						ui.Switch(c, &a.cfg.DeleteAfterUpload)
 					})
-					a.settingsRow(c, "临时文件保留天数", "打开/预览云端文件的临时副本保留天数，超期下次启动清理。", func() {
+					a.settingsRow(c, "临时文件保留天数", "打开/预览云端文件的临时副本保留天数，超期定期清理。", func() {
 						ui.TextInput(c, &a.tempDaysText).Width(80)
+					})
+					a.settingsSection(c, "传输")
+					a.settingsRow(c, "同时上传数", "并发上传任务上限。123 盘并发过高会触发服务端限流，建议 2-4。", func() {
+						ui.TextInput(c, &a.uploadConcText).Width(80)
+					})
+					a.settingsRow(c, "同时下载数", "并发下载任务上限。建议 2-4。", func() {
+						ui.TextInput(c, &a.downloadConcText).Width(80)
 					})
 					a.settingsSection(c, "扩展 · AI")
 					a.settingsRow(c, "通过 MCP 连接的代理", "开启后，AI 代理可以通过本地 MCP 接口浏览和传输文件。", func() {

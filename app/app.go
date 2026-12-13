@@ -94,12 +94,14 @@ type App struct {
 	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
 
 	// MCP 服务端（扩展 → AI）
-	mcpSrv        *mcp.Server
-	showMCPSet    bool   // 设置对话框开关
-	mcpPortText   string // 端口输入框草稿
-	startDirText  string // 本地启动目录输入框草稿
-	previewMBText string // 文本预览上限输入框草稿（MB）
-	tempDaysText  string // 临时文件保留天数输入框草稿
+	mcpSrv           *mcp.Server
+	showMCPSet       bool   // 设置对话框开关
+	mcpPortText      string // 端口输入框草稿
+	startDirText     string // 本地启动目录输入框草稿
+	previewMBText    string // 文本预览上限输入框草稿（MB）
+	tempDaysText     string // 临时文件保留天数输入框草稿
+	uploadConcText   string // 同时上传数输入框草稿
+	downloadConcText string // 同时下载数输入框草稿
 
 	// 123 盘 LIST 最终一致性：刚删除的条目会瞬时残留在结果里、刚创建的可能
 	// 短暂缺失（实测抖动窗口可达数秒，且各次 PROPFIND 结果不一致）。
@@ -354,15 +356,28 @@ func (a *App) saveMCPSettings() {
 		days = 7
 	}
 	a.cfg.TempFileDays = days
+	up := 0
+	_, _ = fmt.Sscanf(strings.TrimSpace(a.uploadConcText), "%d", &up)
+	if up <= 0 || up > 10 {
+		up = 3
+	}
+	a.cfg.UploadConcurrency = up
+	down := 0
+	_, _ = fmt.Sscanf(strings.TrimSpace(a.downloadConcText), "%d", &down)
+	if down <= 0 || down > 10 {
+		down = 3
+	}
+	a.cfg.DownloadConcurrency = down
+	a.tq.SetConcurrency(up, down) // 立即生效
 	if err := a.mcpSrv.SetEnabled(a.cfg.MCPEnabled, port); err != nil {
 		logf("MCP 应用设置失败: %v", err)
 	}
 	if err := a.cfg.Save(); err != nil {
 		logf("配置保存失败: %v", err)
 	} else {
-		logf("[设置] 已保存 启动目录=%q MCP=%v 端口=%d 预览上限=%dMB 校验范围=%s 删本地=%v 确认删除=%v 临时天数=%d",
+		logf("[设置] 已保存 启动目录=%q MCP=%v 端口=%d 预览上限=%dMB 校验范围=%s 删本地=%v 确认删除=%v 临时天数=%d 并发=%d/%d",
 			a.cfg.LocalStartDir, a.cfg.MCPEnabled, a.cfg.MCPPort, a.cfg.TextPreviewMB, a.cfg.VerifyMode,
-			a.cfg.DeleteAfterUpload, a.cfg.ConfirmDelete, a.cfg.TempFileDays)
+			a.cfg.DeleteAfterUpload, a.cfg.ConfirmDelete, a.cfg.TempFileDays, up, down)
 	}
 	a.showMCPSet = false
 	// 启动目录立即生效：目录存在才切，并清空选择回到顶部
@@ -809,6 +824,16 @@ func (a *App) toolbar(c *ui.Context) {
 				days = 7
 			}
 			a.tempDaysText = fmt.Sprintf("%d", days)
+			up := a.cfg.UploadConcurrency
+			if up <= 0 {
+				up = 3
+			}
+			a.uploadConcText = fmt.Sprintf("%d", up)
+			down := a.cfg.DownloadConcurrency
+			if down <= 0 {
+				down = 3
+			}
+			a.downloadConcText = fmt.Sprintf("%d", down)
 			a.win.Update(func() { a.showMCPSet = true })
 		}
 		ui.Spacer(c)
