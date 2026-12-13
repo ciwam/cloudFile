@@ -77,8 +77,9 @@ func TestUploadPathFiltersJunkAndSymlinks(t *testing.T) {
 	a := &App{fs: fs, store: store, tq: transfer.NewQueue(), panelHeight: 190, cloudName: "t"}
 	a.tq.SetFS(fs)
 
-	a.uploadPathBatch(src, ".", 0, false)
-	// 等后台遍历完成
+	pu, _ := a.collectPlan([]string{src}, ".", 0, false)
+	a.enqueueUploadPlan(pu, "", "rename")
+	// 目录创建在后台 goroutine 跑（enqueueUploadPlan 的 uploadMkdir）
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		fs.mu.Lock()

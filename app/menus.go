@@ -61,22 +61,21 @@ func (a *App) rowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 		return it
 	}
 	item("上传到云端", func() {
+		var ps []string
 		for _, e := range es {
-			a.uploadPath(localPath(e.Path), a.cloud.cwd, false)
+			ps = append(ps, localPath(e.Path))
 		}
-		a.showTrans = true
+		a.planUpload(ps, a.cloud.cwd, 0, false)
 	}).Icon(icons.MenuUpload)
 	item("上传并删本地", func() {
 		// 走批次：全成功才删本地副本，完成后云端/本地栏各自刷新
-		// （uploadAndDeleteAwait 实现等待与刷新，确认对话框路径共用）
+		//（uploadAndDeleteAwait 实现等待与刷新，确认对话框路径共用）
 		batch := a.tq.NextBatchID()
-		var locals []string
+		var ps []string
 		for _, e := range es {
-			locals = append(locals, localPath(e.Path))
-			a.uploadPathBatch(localPath(e.Path), a.cloud.cwd, batch, true)
+			ps = append(ps, localPath(e.Path))
 		}
-		a.uploadAndDeleteAwait(batch, locals)
-		a.showTrans = true
+		a.planUpload(ps, a.cloud.cwd, batch, true)
 	}).Icon(icons.MenuUpload)
 	m.Separator()
 	item("在 Finder 中显示", func() {

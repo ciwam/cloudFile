@@ -20,30 +20,16 @@ import (
 func (a *App) uploadLocalPaths(paths []string) {
 	logf("[拖放] 上传 %d 项 → %s", len(paths), a.cloud.cwd)
 	base := a.cloud.cwd
-	// 配置 DeleteAfterUpload 开启时，普通上传（拖放/菜单）也走
-	// "上传后删本地"批次语义：全部成功才删，任一失败全保留
+	// 两阶段：先收集清单并检测同名冲突（有冲突弹三选对话框），后入队。
+	// 配置 DeleteAfterUpload 开启时普通上传也走"上传后删本地"批次语义。
+	batch := 0
 	if a.cfg.DeleteAfterUpload {
-		batch := a.tq.NextBatchID()
-		a.showTrans = true
-		a.uploadAndDeleteAwaitPaths(batch, paths, base)
-		a.win.Invalidate()
-		return
+		batch = a.tq.NextBatchID()
 	}
-	for _, p := range paths {
-		a.uploadPath(p, base, false)
-	}
-	a.showTrans = true // 拖拽传输自动展开进度面板
-	a.win.Invalidate()
+	a.planUpload(paths, base, batch, a.cfg.DeleteAfterUpload)
 }
 
-// uploadAndDeleteAwaitPaths 确认框路径的复用：登记批次回调后逐个入队。
-func (a *App) uploadAndDeleteAwaitPaths(batch int, paths []string, base string) {
-	pending := append([]string{}, paths...)
-	for _, p := range pending {
-		a.uploadPathBatch(p, base, batch, true)
-	}
-	a.uploadAndDeleteAwait(batch, pending)
-}
+// uploadAndDeleteAwait 确认框路径的复用：登记批次回调后逐个入队。
 
 // downloadToPane 把云端路径下载到本地栏当前目录。
 func (a *App) downloadToPane(remotePaths []string) {
@@ -219,10 +205,7 @@ func (a *App) pickAndUpload(dir bool, deleteAfter bool) {
 				a.showTrans = true
 				return
 			}
-			for _, p := range paths {
-				a.uploadPath(p, base, false)
-			}
-			a.showTrans = true
+			a.planUpload(paths, base, 0, false)
 		})
 	})
 }
@@ -238,11 +221,8 @@ func (a *App) confirmDeleteAfterUpload() {
 	batch := a.tq.NextBatchID()
 	pending := append([]string{}, a.pendingUploadPaths...)
 	logf("[上传并删本地] 确认 batch=%d %d 项 → %s", batch, len(pending), base)
-	for _, p := range pending {
-		a.uploadPathBatch(p, base, batch, true) // 此路径即"上传并删本地"确认后的批量上传
-	}
 	a.pendingUploadPaths = nil
-	a.uploadAndDeleteAwait(batch, pending)
+	a.planUpload(pending, base, batch, true)
 }
 
 // uploadAndDeleteAwait 登记批次完成回调：失败提示并保留本地；成功则刷新
@@ -282,78 +262,12 @@ func (a *App) uploadAndDeleteAwait(batch int, localPaths []string) {
 	})
 }
 
-// uploadPath 上传单个文件或整个文件夹（递归）。
-func (a *App) uploadPath(localPath, remoteBase string, deleteAfter bool) {
-	a.uploadPathBatch(localPath, remoteBase, 0, deleteAfter)
-}
-
 // 上传遍历要跳过的文件：macOS 元数据（.DS_Store、AppleDouble、Icon\r）
 // 与临时文件——传到云端是垃圾且可能含隐私。
 func isJunkUploadName(name string) bool {
 	return name == ".DS_Store" || name == "Icon\r" ||
 		strings.HasPrefix(name, "._") ||
 		name == "Thumbs.db" || name == "desktop.ini"
-}
-
-// uploadPathBatch 递归入队上传。整个遍历（含目录创建的网络调用）在后台
-// goroutine 跑——此前在主线程同步 MkdirAll/ReadDir，大目录冻结 UI。
-// os.Stat 用 Lstat 语义（ReadDir 的 DirEntry.IsDir 不跟随链接）：目录
-// 符号链接不递归（隐私泄漏/死链循环），文件符号链接跳过并记日志。
-// 目录创建失败记入 batchFailed，批次按有失败收尾（绝不静默假成功）。
-func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAfter bool) {
-	del := deleteAfter
-	info, err := os.Lstat(localPath)
-	if err != nil {
-		// 入队前失败必须让批次知道：登记一个注定失败的任务，否则批次
-		// 按"全部成功"收尾甚至删本地副本
-		logf("[上传] 入队失败 %s: %v", localPath, err)
-		if batch > 0 {
-			a.tq.EnqueueFailed(filepath.Base(remoteBase), batch, err)
-		}
-		return
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		logf("[上传] 跳过符号链接 %s（不跟随，防泄漏与循环）", localPath)
-		return
-	}
-	name := vfs.SafeName(filepath.Base(localPath))
-	remote := name
-	if remoteBase != "." {
-		remote = remoteBase + "/" + name
-	}
-	if info.IsDir() {
-		a.Safego("downloadToPaneDir", func() {
-			if err := a.fs.MkdirAll(context.Background(), remote); err != nil {
-				logf("[上传] 建目录失败 %s: %v（其下文件不再上传）", remote, err)
-				if batch > 0 {
-					a.tq.EnqueueFailed(name, batch, fmt.Errorf("目录创建失败: %w", err))
-				}
-				return
-			}
-			_ = a.store.Put(context.Background(), vfs.Info{Path: remote, Name: name, IsDir: true, ModTime: info.ModTime()})
-			entries, rerr := os.ReadDir(localPath)
-			if rerr != nil {
-				logf("[上传] 读目录失败 %s: %v", localPath, rerr)
-				if batch > 0 {
-					a.tq.EnqueueFailed(name, batch, fmt.Errorf("读目录失败: %w", rerr))
-				}
-				return
-			}
-			for _, e := range entries {
-				if isJunkUploadName(e.Name()) {
-					logf("[上传] 跳过垃圾文件 %s/%s", localPath, e.Name())
-					continue
-				}
-				a.uploadPathBatch(filepath.Join(localPath, e.Name()), remote, batch, del)
-			}
-		})
-		return
-	}
-	if isJunkUploadName(name) {
-		logf("[上传] 跳过垃圾文件 %s", localPath)
-		return
-	}
-	a.tq.EnqueueUploadBatch(localPath, remote, info.Size(), vfs.ConflictRename, del, batch)
 }
 
 // downloadTree 递归下载云端目录到 destDir（remote 的目录名不追加，

@@ -70,6 +70,14 @@ type App struct {
 	confirmQuit        bool // 传输中退出确认框（OnBeforeQuit 拦下后弹）
 	quitPendingCount   int  // 确认框显示的任务数
 
+	// 同名冲突三选对话框：pendingConflicts 是检测出的冲突清单（上传批次
+	// 在此暂停），选择后按策略入队；applyAll 记住"本次全部应用"的勾选
+	showConflict       bool
+	pendingConflicts   []uploadConflict
+	conflictChoice     string // "overwrite" / "skip" / "rename"（单选草稿）
+	conflictApplyAll   bool   // 本次上传全部应用此选择
+	conflictUpload     *pendingUpload // 冲突处理完要继续的上传批次
+
 	showTrans bool
 
 	lastPane string // 最近被操作的栏（"local"/"cloud"）：空格预览的目标

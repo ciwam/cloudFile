@@ -92,6 +92,26 @@ func (a *App) dialogs(c *ui.Context) {
 			a.pendingUploadPaths = nil
 		})
 	})
+	// 上传同名冲突三选：批次暂停，用户选覆盖/跳过/自动改名后入队
+	ui.Modal(c, &a.showConflict, func() {
+		t := c.Theme()
+		a.dialogTitle(c, "同名冲突")
+		ui.Textf(c, "%d 个文件在云端已存在同名文件，选择处理方式：", len(a.pendingConflicts)).Wrap()
+		ui.Column(c).Gap(4).Padding(8).Radius(8).Background(t.Surface).FillWidth().Children(func() {
+			for _, cf := range a.pendingConflicts {
+				ui.Text(c, conflictSummary(cf)).SingleLine().FontSize(12).TextColor(t.TextMuted)
+			}
+		})
+		choice := func(label, value string) {
+			ui.Radio(c, &a.conflictChoice, value, label)
+		}
+		choice("覆盖云端文件", "overwrite")
+		choice("跳过（保留云端）", "skip")
+		choice("自动改名（xxx(1).ext）", "rename")
+		ui.Checkbox(c, &a.conflictApplyAll, "本次上传全部应用此选择")
+		ui.Text(c, "覆盖后云端原文件不可恢复。").Wrap().FontSize(12).TextColor(t.Danger)
+		a.dialogActions(c, "继续上传", a.confirmConflict, a.cancelConflict)
+	})
 	// 下载（文件或整个文件夹回本地；可选下载后删云端副本——腾空间）
 	ui.Modal(c, &a.confirmMigrate, func() {
 		t := c.Theme()
