@@ -163,6 +163,14 @@ func Run(fs vfs.FS, store *cache.Store, cloudName string) error {
 	a.tq.SetConcurrency(cfg.UploadConcurrency, cfg.DownloadConcurrency)
 	temp.Cleanup(cfg.TempFileDays) // 启动时清崩溃残留与过期临时文件
 	defer temp.CleanupAll()        // 退出清空
+	// 单实例锁：两个实例共写同一 SQLite 缓存库会互相损坏（modernc/sqlite
+	// 无跨进程写锁保护）。拿到锁的实例继续跑，后启动的把命令行交给
+	// 第一实例后退出。锁按应用名识别，先固定名避免 dev/打包名不一致。
+	mygo.App.SetName("cloudFile")
+	if !mygo.App.RequestSingleInstanceLock() {
+		logf("[启动] 检测到已有实例在运行，本次启动退出")
+		return nil
+	}
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:   "cloudFile",
