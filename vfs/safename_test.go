@@ -1,7 +1,11 @@
 // SafeName 文件名清洗的单元测试：路径穿越、控制字符、超长名。
 package vfs
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
 
 func TestSafeName(t *testing.T) {
 	cases := []struct {
@@ -34,11 +38,27 @@ func TestSafeName(t *testing.T) {
 	if len(got) > 250 {
 		t.Errorf("超长名未截断: %d 字节", len(got))
 	}
-	// 截断点必须是合法 UTF-8
-	for i := range got {
-		_ = i
+	// 截断点必须是合法 UTF-8（多字节字符的末字节本身就是 continuation
+	// byte，不能用末字节判断——用 utf8.ValidString）
+	if !utf8.ValidString(got) {
+		t.Errorf("截断劈开了 UTF-8 序列: %q", got)
 	}
-	if got[len(got)-1] == '\x80' || got[len(got)-1]&0xC0 == 0x80 {
-		t.Errorf("截断劈开了 UTF-8 序列")
+}
+
+func TestSafeNameTruncatesMidRune(t *testing.T) {
+	// 83 个汉字 = 249 字节；84 个 = 252 字节，截断后必须仍是合法 UTF-8
+	s := ""
+	for len(s) < 252 {
+		s += "录"
+	}
+	got := SafeName(s)
+	if !utf8.ValidString(got) {
+		t.Fatalf("截断结果不是合法 UTF-8: %q", got)
+	}
+	if len(got) > 250 {
+		t.Errorf("未截断: %d 字节", len(got))
+	}
+	if got != strings.Repeat("录", len(got)/3) {
+		t.Errorf("截断出现残缺字符: %q", got)
 	}
 }

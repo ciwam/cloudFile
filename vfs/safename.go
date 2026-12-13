@@ -3,6 +3,7 @@ package vfs
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // SafeName 把一个本地文件名清洗成可安全用作云端路径段的名称：
@@ -26,16 +27,20 @@ func SafeName(name string) string {
 		sb.WriteRune(r)
 	}
 	name = sb.String()
-	// 按字节截断，不劈开 UTF-8 序列
+	// 按字节截断，不劈开 UTF-8 序列（DecodeLastRune 遇残缺序列返回
+	// RuneError 且宽度为 1，逐步回退到完整边界）
 	const maxNameBytes = 250
-	cut := len(name)
-	if cut > maxNameBytes {
-		cut = maxNameBytes
+	if len(name) > maxNameBytes {
+		cut := maxNameBytes
+		for cut > 0 {
+			r, size := utf8.DecodeLastRuneInString(name[:cut])
+			if r != utf8.RuneError || size != 1 {
+				break
+			}
+			cut--
+		}
+		name = name[:cut]
 	}
-	for cut > 0 && !utf8Start(name[cut-1]) {
-		cut--
-	}
-	name = name[:cut]
 	if strings.TrimSpace(name) == "" {
 		return "untitled"
 	}
