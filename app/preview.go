@@ -427,7 +427,10 @@ func (a *App) previewAsyncDownload(e vfs.Info, key string) {
 		t := a.tq.EnqueueDownload(e.Path, local, e.Size)
 		tk, ok := <-a.tq.Done(t.ID)
 		if !ok || tk.State != transfer.StateDone {
+			// 连 .part 一起清：预览临时副本不值得续传（下次预览重新
+			// 下载），残件会占盘直到按天清理
 			os.Remove(local)
+			os.Remove(local + ".part")
 			logf("[预览] 下载失败 %s state=%v", e.Path, tk.State)
 			win.Update(func() {
 				if seq == a.previewSeq && a.preview.open {

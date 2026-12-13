@@ -106,7 +106,9 @@ func (a *App) openRemoteFile(e vfs.Info) {
 		t := a.tq.EnqueueDownloadETag(e.Path, local, e.Size, e.ETag)
 		tk, ok := <-a.tq.Done(t.ID)
 		if !ok || tk.State != transfer.StateDone {
+			// 连 .part 一起清（临时副本不值得续传，残件占盘）
 			os.Remove(local)
+			os.Remove(local + ".part")
 			logf("[打开] 云端 %s 失败: 下载未完成", e.Path)
 			win.Update(func() { a.cloud.loadErr = "下载失败: " + e.Name })
 			return
