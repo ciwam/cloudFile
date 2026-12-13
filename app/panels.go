@@ -189,10 +189,14 @@ func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
 	})
 }
 
-// transState 任务状态文案与颜色。
+// transState 任务状态文案与颜色。Done 但带 Err（如上传成功删本地失败）
+// 的任务不算纯成功：文案换警示，让用户知道有残留问题。
 func (a *App) transState(tk transfer.Task, t *ui.Theme) (string, ui.Color) {
 	switch tk.State {
 	case transfer.StateDone:
+		if tk.Err != "" {
+			return "成功（有警告）", t.Warning
+		}
 		return "完成", t.Success
 	case transfer.StateFailed:
 		return "失败", t.Danger
@@ -287,6 +291,8 @@ func (a *App) historyCard(c *ui.Context, tk transfer.Task) {
 		ui.Text(c, name).Grow(1).SingleLine()
 		if tk.State == transfer.StateFailed && tk.Err != "" {
 			ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Grow(2).SingleLine()
+		} else if tk.State == transfer.StateDone && tk.Err != "" {
+			ui.Text(c, tk.Err).FontSize(11).TextColor(t.Warning).Grow(2).SingleLine()
 		} else if tk.Size > 0 {
 			ui.Text(c, a.fmtSize(tk.Size)).FontSize(11).TextColor(t.TextMuted)
 		}
