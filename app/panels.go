@@ -37,11 +37,34 @@ func (a *App) transferPanel(c *ui.Context) {
 	sort.SliceStable(sorted, func(i, j int) bool { return rank(sorted[i]) < rank(sorted[j]) })
 
 	ui.Column(c).Grow(1).Fill().Border(1, t.Border).Background(t.Background).Children(func() {
-		// 标题：状态摘要 + 关闭（进度/记录已拆为两个独立面板，面板内不再有 Tab）
+		// 标题：状态摘要 + 总进度/总速度 + 关闭（进度/记录已拆为两个独立面板）
 		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
 			if active > 0 {
 				ui.Spinner(c)
+				var totalSize, totalDone int64
+				var speedBps float64
+				for _, tk := range sorted {
+					switch tk.State {
+					case transfer.StateRunning, transfer.StateVerifying:
+						if tk.Size > 0 {
+							totalSize += tk.Size
+							totalDone += tk.Done
+							if secs := time.Since(tk.StartedAt).Seconds(); secs > 1 && tk.Done > 0 {
+								speedBps += float64(tk.Done) / secs
+							}
+						}
+					case transfer.StatePending:
+						totalSize += tk.Size
+					}
+				}
 				ui.Textf(c, "传输 %d 个进行中", active).TextColor(t.TextMuted)
+				if totalSize > 0 {
+					ui.Textf(c, "总计 %s / %s", a.fmtSize(totalDone), a.fmtSize(totalSize)).FontSize(11).SingleLine()
+					ui.Progress(c, float64(totalDone)/float64(totalSize)).Width(120).Height(4)
+					if speedBps > 0 {
+						ui.Textf(c, "%s/s", a.fmtSize(int64(speedBps))).FontSize(11).TextColor(t.TextMuted).SingleLine()
+					}
+				}
 			} else {
 				ui.Text(c, "传输全部完成").TextColor(t.Success)
 			}
