@@ -96,7 +96,13 @@ func cachePath() string {
 	if err != nil {
 		dir = os.TempDir()
 	}
-	p := filepath.Join(dir, "cloudFile")
+	name := "cloudFile"
+	// dev 模式（文件密钥）与正式版（Keychain 密钥）密钥不同，共用缓存库
+	// 会互解不开密文（正式版启动报凭据解密失败）。dev 数据隔离到独立目录。
+	if os.Getenv("CLOUDFILE_KEY_FILE") == "1" {
+		name = "cloudFile-dev"
+	}
+	p := filepath.Join(dir, name)
 	if err := os.MkdirAll(p, 0o700); err != nil {
 		p = os.TempDir()
 	}
@@ -107,8 +113,7 @@ func cachePath() string {
 // 打包版用户看不到 stderr）。
 func alertFatal(title, msg string) {
 	fmt.Fprintf(os.Stderr, "%s: %s\n", title, msg)
-	script := fmt.Sprintf(`display dialog %q with title %q buttons {"好"} default button "好" with icon stop`,
-		msg, title)
+	script := fmt.Sprintf(`display dialog %q with title %q buttons {"好"} default button "好" with icon stop`, msg, title)
 	_ = exec.Command("osascript", "-e", script).Run()
 }
 
@@ -121,7 +126,9 @@ func recoverCredentials(cause error) bool {
 			"常见原因：系统钥匙串中的密钥被删除或访问被拒绝。\n\n"+
 			"「重置」将删除本地缓存数据库与旧密钥（云端文件不受影响），"+
 			"应用回到首次启动状态，你需要重新配置网盘账号。", cause)
-	script := fmt.Sprintf(`display dialog %q with title "凭据无法读取" buttons {"退出", "重置"} default button "重置" with icon warning`,
+	// icon caution 而非 warning：部分 macOS 版本 icon warning 常量缺资源，
+	// AppleScript 报 -192"资源没有找到"，弹窗静默失败（双击启动即表现为闪退）
+	script := fmt.Sprintf(`display dialog %q with title "凭据无法读取" buttons {"退出", "重置"} default button "重置" with icon caution`,
 		msg)
 	out, err := exec.Command("osascript", "-e", script).Output()
 	if err != nil {

@@ -61,7 +61,13 @@ func Dir() string {
 	if err != nil {
 		base = os.TempDir()
 	}
-	p := filepath.Join(base, "cloudFile")
+	// dev 模式与正式版隔离（配置/传输记录互不污染；缓存库同步隔离，
+	// 见 cmd/cloudfile cachePath——密钥体系不同，数据不能互通）
+	name := "cloudFile"
+	if os.Getenv("CLOUDFILE_KEY_FILE") == "1" {
+		name = "cloudFile-dev"
+	}
+	p := filepath.Join(base, name)
 	_ = os.MkdirAll(p, 0o700)
 	return p
 }

@@ -40,13 +40,18 @@ type Server struct {
 	LocalList func(path string) (any, error)
 }
 
-// TokenPath 会话令牌的存放路径（用户缓存目录，0600 权限）。
+// TokenPath 会话令牌的存放路径（用户缓存目录，0600 权限）。dev 模式
+// （文件密钥）与正式版隔离目录，避免 dev 测试轮换掉正式版的令牌。
 func TokenPath() string {
 	base, err := os.UserCacheDir()
 	if err != nil {
 		base = os.TempDir()
 	}
-	p := filepath.Join(base, "cloudFile")
+	name := "cloudFile"
+	if os.Getenv("CLOUDFILE_KEY_FILE") == "1" {
+		name = "cloudFile-dev"
+	}
+	p := filepath.Join(base, name)
 	_ = os.MkdirAll(p, 0o700)
 	return filepath.Join(p, "mcp-token")
 }
