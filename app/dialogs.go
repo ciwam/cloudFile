@@ -216,15 +216,9 @@ func (a *App) dialogs(c *ui.Context) {
 					a.showMCPSet = false
 				}
 			})
-			// 细滚动条：默认样式粗且实（截图里那条灰柱），设置面板里很抢眼。
-			// 4px 圆角拇指，主题滚动条色（随明暗模式）再调淡，悬浮恢复原深。
-			st := c.Theme()
-			ui.Scroll(c).MaxHeight(460).ScrollbarStyle(ui.ScrollbarStyle{
-				ThumbWidth: 4,
-				Radius:     2,
-				Thumb:      st.Scrollbar.Alpha(0.4),
-				Hover:      st.Scrollbar,
-			}).Children(func() {
+			// 隐藏滚动条：设置项不多，条本身抢眼（用户反馈）；滚轮/
+			// 触控板/键盘滚动不受影响
+			ui.Scroll(c).MaxHeight(460).Scrollbars(false).Children(func() {
 				ui.Column(c).Fill().Gap(2).Children(func() {
 					a.settingsSection(c, "云端账号")
 					a.settingsRow(c, "连接的网盘", "改服务器/账号/密码后重新连接；密码密文存本地，密钥在系统钥匙串。", func() {
