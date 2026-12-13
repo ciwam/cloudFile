@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 
@@ -189,7 +190,12 @@ func (s *Store) Rename(ctx context.Context, oldPath, newPath string) error {
 		oldPrefix = "/%"
 		newPrefix = newPath + "/"
 	}
-	// 1. 更新后代：path/parent 前缀整段替换（"/old" → "/new"，len(oldPath)+2 跳过 oldPath 本身和斜杠）
+	// 1. 更新后代：path/parent 前缀整段替换（"/old" → "/new"）。substr
+	// 偏移按 SQLite 字符语义（UTF-8 码点）计——Go len 是字节数，中文目录
+	// 名两者不等，用字节长度会把后代路径截成乱码。substr 从第 skip 个
+	// 字符起（1 基），oldPath 加斜杠共 RuneCount+1 个字符，其后第一个
+	// 后代字符位于 RuneCount+2。
+	skip := utf8.RuneCountInString(oldPath) + 2
 	_, err := s.db.ExecContext(ctx, `
 UPDATE entries SET
 	path = ? || substr(path, ?),
@@ -198,9 +204,9 @@ UPDATE entries SET
 		ELSE ? || substr(parent, ?)
 	END
 WHERE path LIKE ? OR parent = ? OR parent LIKE ?`,
-		newPrefix, len(oldPath)+2,
+		newPrefix, skip,
 		oldPath, newPath,
-		newPrefix, len(oldPath)+2,
+		newPrefix, skip,
 		oldPrefix, oldPath, oldPrefix)
 	if err != nil {
 		return err

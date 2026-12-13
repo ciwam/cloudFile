@@ -212,3 +212,44 @@ func TestCountAndMeta(t *testing.T) {
 		t.Fatal("Finish 后 LastIndexed 应有值")
 	}
 }
+
+// TestRenameCascadesChinese 中文目录级联重命名：substr 偏移必须按字符数
+// 而非字节数——此前用 len()（字节），中文前缀下后代路径被截成乱码。
+func TestRenameCascadesChinese(t *testing.T) {
+	s := openT2(t)
+	ctx := context.Background()
+	entries := []vfs.Info{
+		{Path: "2026资料", Name: "2026资料", IsDir: true},
+		{Path: "2026资料/合同", Name: "合同", IsDir: true},
+		{Path: "2026资料/合同/风险要点.md", Name: "风险要点.md", Size: 5},
+		{Path: "2026资料/纪要.md", Name: "纪要.md", Size: 6},
+	}
+	for _, e := range entries {
+		if err := s.Put(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Rename(ctx, "2026资料", "2027档案"); err != nil {
+		t.Fatal(err)
+	}
+	// 后代路径必须完整（中文字符按码点替换，不截断）。逐层 List 验证
+	// path 与 parent 树一致（Store 无 Stat，且 List 能同时暴露乱码）。
+	sub, ok, err := s.List(ctx, "2027档案")
+	if err != nil || !ok || len(sub) != 2 {
+		t.Fatalf("List 新目录: ok=%v n=%d err=%v", ok, len(sub), err)
+	}
+	deep, ok, err := s.List(ctx, "2027档案/合同")
+	if err != nil || !ok || len(deep) != 1 || deep[0].Path != "2027档案/合同/风险要点.md" {
+		t.Fatalf("深层后代路径不完整或乱码: ok=%v err=%v %+v", ok, err, deep)
+	}
+	if sub[0].Path != "2027档案/合同" && sub[1].Path != "2027档案/合同" {
+		t.Fatalf("子目录 path 不对: %+v", sub)
+	}
+	// 旧路径全部不存在
+	root, _, _ := s.List(ctx, ".")
+	for _, it := range root {
+		if it.Path == "2026资料" {
+			t.Error("旧路径 2026资料 应已不存在")
+		}
+	}
+}
