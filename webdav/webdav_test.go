@@ -1,0 +1,158 @@
+// webdav 层修复的单元测试（httptest 假服务器）：
+//   - Walk infinity 失败仅在"不支持"类错误回退逐层，429/5xx 直接报错
+//   - MkdirAll 遇同名文件报错而非静默当目录
+//   - Put 覆盖语义带 If-Match 条件写，412 时不静默覆盖
+package webdav
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/wangs/cloudFile/vfs"
+)
+
+const propfindResp = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/webdav/dir/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+<d:response><d:href>/webdav/dir/a.txt</d:href><d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength><d:resourcetype/><d:getetag>"e1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`
+
+func testFS(t *testing.T, handler http.HandlerFunc) *FS {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return New(Config{BaseURL: srv.URL + "/webdav", Username: "u", Password: "p"})
+}
+
+// TestWalkRateLimitNoFallback：infinity PROPFIND 返回 429 时 Walk 直接报错，
+// 不回退逐层（逐层只会打更多请求把限流打得更狠）。
+func TestWalkRateLimitNoFallback(t *testing.T) {
+	lists := 0
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		lists++
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	err := fs.Walk(context.Background(), "dir", func(vfs.Info) error { return nil })
+	if err == nil {
+		t.Fatal("429 应直接报错")
+	}
+	// do() 层会重试 429 最多 3 次（预期），但不得第 4 次请求（逐层回退）
+	if lists > 3 {
+		t.Fatalf("429 不应回退逐层遍历（实际请求数 %d，重试上限 3）", lists)
+	}
+}
+
+// TestWalkUnsupportedFallsBack：infinity 返回 403（不支持）时回退逐层，
+// 仍能遍历到文件。
+func TestWalkUnsupportedFallsBack(t *testing.T) {
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Header.Get("Depth") == "infinity":
+			w.WriteHeader(http.StatusForbidden)
+		case r.Method == "PROPFIND": // Depth:1 / Depth:0 逐层
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(207)
+			io.WriteString(w, propfindResp)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	var seen []string
+	err := fs.Walk(context.Background(), "dir", func(i vfs.Info) error {
+		seen = append(seen, i.Path)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("回退遍历失败: %v", err)
+	}
+	if len(seen) != 1 || !strings.HasSuffix(seen[0], "a.txt") {
+		t.Fatalf("应遍历到 a.txt, got %v", seen)
+	}
+}
+
+// TestMkdirAllFileInPath：路径中已有同名文件时报错，而不是静默当目录。
+func TestMkdirAllFileInPath(t *testing.T) {
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PROPFIND" {
+			// /webdav/locked 是文件
+			w.WriteHeader(207)
+			io.WriteString(w, `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/webdav/locked</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	err := fs.MkdirAll(context.Background(), "locked/sub")
+	if err == nil {
+		t.Fatal("同名文件应报错")
+	}
+	if !strings.Contains(err.Error(), "已存在且是文件") {
+		t.Fatalf("报错应说明根因, got %v", err)
+	}
+}
+
+// TestPutOverwriteIfMatch：覆盖语义且云端已有 ETag 时，PUT 必须带 If-Match；
+// 服务器返回 412 时 Put 报错（不静默覆盖）。
+func TestPutOverwriteIfMatch(t *testing.T) {
+	var gotIfMatch string
+	var putCount int
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.WriteHeader(207)
+			io.WriteString(w, `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/webdav/f.txt</d:href><d:propstat><d:prop><d:getcontentlength>1</d:getcontentlength><d:resourcetype/><d:getetag>"old-etag"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`)
+		case "PUT":
+			putCount++
+			gotIfMatch = r.Header.Get("If-Match")
+			// Stat 校验（Put 尾部 statWithConsistency）
+			if r.Header.Get("If-Match") != `"old-etag"` {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			w.Header().Set("ETag", `"old-etag"`)
+			io.WriteString(w, propfindResp) // 大小=3 不符会被校验拒——用一致大小
+		}
+	})
+	// 覆盖语义：云端 ETag 为 old-etag，PUT 必须携带 If-Match 头
+	_, _ = fs.Put(context.Background(), "f.txt", strings.NewReader("abc"), 3, vfs.ConflictOverwrite)
+	if putCount != 1 {
+		t.Fatalf("应发起一次 PUT, got %d", putCount)
+	}
+	if gotIfMatch != `"old-etag"` {
+		t.Fatalf("覆盖 PUT 应带 If-Match: old-etag, got %q", gotIfMatch)
+	}
+}
+
+// TestPutPreconditionFailedSurfaces：If-Match 不匹配（服务器回 412）时
+// Put 必须返回错误，云端内容不被覆盖。
+func TestPutPreconditionFailedSurfaces(t *testing.T) {
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.WriteHeader(207)
+			io.WriteString(w, `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/webdav/f.txt</d:href><d:propstat><d:prop><d:getcontentlength>1</d:getcontentlength><d:resourcetype/><d:getetag>"etag-x"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`)
+		case "PUT":
+			// 模拟检查与写入之间被并发修改：If-Match 与服务器当前值不符
+			w.WriteHeader(http.StatusPreconditionFailed)
+		}
+	})
+	_, err := fs.Put(context.Background(), "f.txt", strings.NewReader("abc"), 3, vfs.ConflictOverwrite)
+	if err == nil {
+		t.Fatal("412 必须报错，不得静默当作成功")
+	}
+	if !strings.Contains(err.Error(), "刚被其他端修改") {
+		t.Fatalf("412 错误信息应说明原因, got %v", err)
+	}
+}

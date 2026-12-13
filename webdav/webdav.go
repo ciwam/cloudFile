@@ -197,6 +197,21 @@ func (f *FS) doOnce(ctx context.Context, method, path string, depth string, body
 	return resp, nil
 }
 
+// statusError 带状态码的语义错误（statusErr 返回）；调用方按 code 精确
+// 判断失败类别（如 Walk 只对"不支持"类回退），不必解析错误文本。
+type statusError struct {
+	method, path string
+	code         int
+}
+
+func (e *statusError) Error() string {
+	switch e.code {
+	case http.StatusForbidden:
+		return fmt.Sprintf("webdav: %s %s -> HTTP 403（检查流量额度/会员状态/应用密码权限）", e.method, e.path)
+	}
+	return fmt.Sprintf("webdav: %s %s -> HTTP %d", e.method, e.path, e.code)
+}
+
 // statusErr 非 2xx 的错误映射。403（无流量额度/权限）单独说明常见原因。
 func (f *FS) statusErr(method, path string, code int) error {
 	switch code {
@@ -204,10 +219,8 @@ func (f *FS) statusErr(method, path string, code int) error {
 		return vfs.ErrNotExist
 	case http.StatusConflict:
 		return vfs.ErrNotExist // 父目录不存在，123 盘返回 409
-	case http.StatusForbidden:
-		return fmt.Errorf("webdav: %s %s -> HTTP 403（检查流量额度/会员状态/应用密码权限）", method, path)
 	}
-	return fmt.Errorf("webdav: %s %s -> HTTP %d", method, path, code)
+	return &statusError{method, path, code}
 }
 
 // propfind 解析 multistatus 响应。keepSelf=false 时剔除基准路径自身（Depth:1 列目录用）；
@@ -369,10 +382,28 @@ func (f *FS) List(ctx context.Context, path string) ([]vfs.Info, error) {
 	return items, nil
 }
 
+// walkFallbackErr 判断 infinity PROPFIND 失败后是否值得回退逐层遍历：
+// 400/403/501 表示服务器不支持 Depth: infinity（或无权限递归），回退有
+// 意义。429（限流）/5xx/网络错误回退只会放大请求数、把限流打得更狠，
+// 直接报错让上层（索引/校验）按失败处理。
+func walkFallbackErr(err error) bool {
+	var se *statusError
+	if errors.As(err, &se) {
+		return se.code == http.StatusBadRequest || se.code == http.StatusForbidden ||
+			se.code == http.StatusNotImplemented
+	}
+	return false // 网络错误/429/5xx 不回退
+}
+
 func (f *FS) Walk(ctx context.Context, root string, fn func(vfs.Info) error) error {
-	// 123 盘支持 Depth: infinity，优先尝试；其他服务器返回 400/403 时回退逐层遍历
+	// 123 盘支持 Depth: infinity，优先尝试；仅对"不支持"类错误回退逐层遍历。
+	// keepSelf=false 剔除 root 自身——Walk 语义是 root 之下的条目。
 	items, err := f.propfind(ctx, root, "infinity", false)
 	if err != nil {
+		if !walkFallbackErr(err) {
+			return err
+		}
+		// 回退逐层遍历（Walk 语义不含根自身，与缓存"根不入库"约定一致）
 		return f.walkShallow(ctx, root, fn)
 	}
 	for _, it := range items {
@@ -410,26 +441,26 @@ func (f *FS) Open(ctx context.Context, path string) (io.ReadCloser, error) {
 }
 
 // resolveConflict 检查目标是否存在，按策略返回：ok=false 表示跳过。
-func (f *FS) resolveConflict(ctx context.Context, path string, conflict vfs.Conflict) (newPath string, ok bool, err error) {
-	_, statErr := f.Stat(ctx, path)
+func (f *FS) resolveConflict(ctx context.Context, path string, conflict vfs.Conflict) (newPath string, existingETag string, ok bool, err error) {
+	info, statErr := f.Stat(ctx, path)
 	if statErr == nil {
 		// 已存在
 		switch conflict {
 		case vfs.ConflictOverwrite:
-			return path, true, nil
+			return path, info.ETag, true, nil
 		case vfs.ConflictSkip:
-			return path, false, nil
+			return path, "", false, nil
 		case vfs.ConflictRename:
 			np, err := f.uniquePath(ctx, path)
-			return np, err == nil, err
+			return np, "", err == nil, err
 		default: // fail
-			return path, false, vfs.ErrExist
+			return path, "", false, vfs.ErrExist
 		}
 	}
 	if statErr != vfs.ErrNotExist {
-		return path, false, statErr
+		return path, "", false, statErr
 	}
-	return path, true, nil
+	return path, "", true, nil
 }
 
 // uniquePath 生成 name(1).ext、name(2).ext……第一个不存在的路径。
@@ -461,7 +492,7 @@ func (f *FS) Put(ctx context.Context, path string, r io.Reader, size int64, conf
 	if path == "." || path == "" {
 		return nil, fmt.Errorf("webdav: 非法目标路径 %q", path)
 	}
-	finalPath, ok, err := f.resolveConflict(ctx, path, conflict)
+	finalPath, existingETag, ok, err := f.resolveConflict(ctx, path, conflict)
 	if err != nil {
 		return nil, err
 	}
@@ -473,11 +504,21 @@ func (f *FS) Put(ctx context.Context, path string, r io.Reader, size int64, conf
 		return nil, err
 	}
 	req.ContentLength = size
+	// If-Match 条件写：覆盖语义下把 resolveConflict 时看到的 ETag 交给
+	// 服务器原子校验。检查与写入之间若被别人改过（ETag 变了/文件删了），
+	// 服务器返回 412 而不是静默覆盖（TOCTOU）。ETag 不可用（服务器没回
+	// 或一致性窗口内还没生成）时退回无条件写——弱保证好过误拦正常上传。
+	if conflict == vfs.ConflictOverwrite && existingETag != "" {
+		req.Header.Set("If-Match", `"`+existingETag+`"`)
+	}
 	resp, err := f.http.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	resp.Body.Close()
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return nil, fmt.Errorf("webdav: PUT %s 被拒绝（云端文件在覆盖前刚被其他端修改），未写入", finalPath)
+	}
 	if resp.StatusCode >= 400 {
 		return nil, f.statusErr("PUT", finalPath, resp.StatusCode)
 	}
@@ -519,8 +560,13 @@ func (f *FS) MkdirAll(ctx context.Context, path string) error {
 	cur := ""
 	for _, p := range parts {
 		cur = cur + "/" + p
-		_, err := f.Stat(ctx, strings.TrimPrefix(cur, "/"))
+		info, err := f.Stat(ctx, strings.TrimPrefix(cur, "/"))
 		if err == nil {
+			// 路径已存在：必须是目录，同名文件会让后续 MKCOL/PUT 全部
+			// 失败且报错落在子路径上（偏离根因），这里直接报清楚
+			if !info.IsDir {
+				return fmt.Errorf("webdav: MkdirAll %s: %s 已存在且是文件，无法作为目录", path, strings.TrimPrefix(cur, "/"))
+			}
 			continue
 		}
 		if err != vfs.ErrNotExist {
