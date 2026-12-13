@@ -372,6 +372,37 @@ func rotateLogFile(now time.Time) {
 		return
 	}
 	logFile, logDay = f, day
+	pruneLogFiles(dir, day)
+}
+
+// logKeepDays 日志文件保留天数（每天一个，超出删除；挂机数月不堆积）。
+const logKeepDays = 7
+
+// pruneLogFiles 删除保留期之外的日志文件（app-YYYY-MM-DD.log 与其 .1）。
+// 目录读不到静默放弃——清理失败不该影响日志主流程。
+func pruneLogFiles(dir, today string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff, err := time.Parse("2006-01-02", today)
+	if err != nil {
+		return
+	}
+	cutoff = cutoff.AddDate(0, 0, -logKeepDays)
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "app-") || len(name) < 14 {
+			continue
+		}
+		day := strings.TrimSuffix(strings.TrimPrefix(name, "app-"), ".log.1")
+		day = strings.TrimSuffix(day, ".log")
+		d, err := time.Parse("2006-01-02", day)
+		if err != nil || !d.Before(cutoff) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }
 
 // wireMCP 创建 MCP 服务端并按配置启动（扩展 → AI → 通过 MCP 连接的代理）。
