@@ -320,25 +320,29 @@ func (a *App) verifyDirAsync(dir string) {
 		}
 		a.mu.Unlock()
 
+		// 缓存落地无条件执行：校验结论（stable/gone）是云端事实，写缓存
+		// 与用户看哪个目录无关——此前绑在 cwd 检查里，用户切走目录后差异
+		// 被丢弃、回来要重新走一遍宽限期。视图刷新（a.cloud.entries）才
+		// 需要检查当前目录。
+		// 缓存为空（首次列目录）时直接信任云端，否则永远等不到确认
+		cached, ok, _ := a.store.List(context.Background(), dir)
+		if ok && len(cached) == 0 && len(cloud) > 0 {
+			for _, e := range cloud {
+				if a.store.Tombstoned(context.Background(), e.Path, tombstoneTTL) {
+					continue
+				}
+				_ = a.store.Put(context.Background(), e)
+			}
+		}
+		for _, e := range stable {
+			_ = a.store.Put(context.Background(), e)
+		}
+		for _, path := range gone {
+			_ = a.store.Delete(context.Background(), path)
+		}
 		a.win.Update(func() {
 			if a.cloud.cwd != dir {
 				return
-			}
-			// 缓存为空（首次列目录）时直接信任云端，否则永远等不到确认
-			cached, ok, _ := a.store.List(context.Background(), dir)
-			if ok && len(cached) == 0 && len(cloud) > 0 {
-				for _, e := range cloud {
-					if a.store.Tombstoned(context.Background(), e.Path, tombstoneTTL) {
-						continue
-					}
-					_ = a.store.Put(context.Background(), e)
-				}
-			}
-			for _, e := range stable {
-				_ = a.store.Put(context.Background(), e)
-			}
-			for _, path := range gone {
-				_ = a.store.Delete(context.Background(), path)
 			}
 			entries, _, _ := a.store.List(context.Background(), dir)
 			if sameEntries(entries, a.cloud.entries) {
