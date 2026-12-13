@@ -212,19 +212,19 @@ func (a *App) blankMenuItems(m *ui.Menu, p *pane) {
 
 // trashLocalEntry 把本地条目移入废纸篓并刷新本地栏。
 func (a *App) trashLocalEntry(e vfs.Info) {
-	go func() {
+	a.Safego("trashLocalEntry", func() {
 		if err := transfer.TrashLocal(localPath(e.Path)); err != nil {
 			logf("移到废纸篓失败 %s: %v", e.Path, err)
 			return
 		}
 		logf("[废纸篓] %s", e.Path)
 		a.win.Update(func() { a.refreshPane(a.local) })
-	}()
+	})
 }
 
 // deleteCloudEntry 删除云端条目（递归）并同步缓存、刷新云端栏。
 func (a *App) deleteCloudEntry(e vfs.Info) {
-	go func() {
+	a.Safego("deleteCloudEntry", func() {
 		if err := a.fs.Delete(context.Background(), e.Path); err != nil {
 			logf("删除失败 %s: %v", e.Path, err)
 			return
@@ -232,7 +232,7 @@ func (a *App) deleteCloudEntry(e vfs.Info) {
 		logf("[删除云端] %s 目录=%v", e.Path, e.IsDir)
 		_ = a.store.Delete(context.Background(), e.Path)
 		a.win.Update(func() { a.refreshPane(a.cloud) })
-	}()
+	})
 }
 
 // applyRename 应用重命名（renameSide 决定目标栏：云端 vfs.Rename +
@@ -255,7 +255,7 @@ func (a *App) applyRename() {
 		if dir != "." {
 			target = dir + "/" + name
 		}
-		go func() {
+		a.Safego("renameLocal", func() {
 			if err := os.Rename(localPath(old), localPath(target)); err != nil {
 				logf("[重命名] 本地 %s → %s 失败: %v", old, target, err)
 				a.win.Update(func() { a.local.loadErr = "重命名失败: " + err.Error() })
@@ -263,7 +263,7 @@ func (a *App) applyRename() {
 			}
 			logf("[重命名] 本地 %s → %s", old, target)
 			a.win.Update(func() { a.refreshPane(a.local) })
-		}()
+		})
 	default:
 		old := a.cloud.selPath
 		if old == "" {
@@ -281,7 +281,7 @@ func (a *App) applyRename() {
 		} else {
 			target = dir + "/" + name
 		}
-		go func() {
+		a.Safego("renameCloud", func() {
 			if err := a.fs.Rename(context.Background(), old, target); err != nil {
 				logf("重命名失败 %s → %s: %v", old, target, err)
 				return
@@ -289,7 +289,7 @@ func (a *App) applyRename() {
 			logf("[重命名] %s → %s", old, target)
 			_ = a.store.Rename(context.Background(), old, target)
 			a.win.Update(func() { a.refreshPane(a.cloud) })
-		}()
+		})
 	}
 }
 

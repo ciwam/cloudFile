@@ -96,7 +96,7 @@ func (a *App) mcpDownload(remotePath, destPath string) (any, error) {
 	a.win.Update(func() {
 		a.showTrans = true // MCP 触发的传输也展示进度面板
 		tk := a.tq.EnqueueDownload(remotePath, destPath, st.Size)
-		go func() {
+		a.Safego("mcpHandler", func() {
 			for range 600 { // 最多等 5 分钟
 				time.Sleep(500 * time.Millisecond)
 				for _, t := range a.tq.Tasks() {
@@ -117,7 +117,7 @@ func (a *App) mcpDownload(remotePath, destPath string) (any, error) {
 				}
 			}
 			done <- fmt.Errorf("下载超时")
-		}()
+		})
 	})
 	if err := <-done; err != nil {
 		logf("[mcp] download %s → %s 失败: %v", remotePath, destPath, err)

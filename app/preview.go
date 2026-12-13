@@ -203,7 +203,7 @@ func (a *App) previewLoadingDir(e vfs.Info) {
 	seq := a.previewSeq
 	side := a.preview.side
 	win := a.win
-	go func() {
+	a.Safego("previewLoad", func() {
 		var info previewDirInfo
 		if side == "local" {
 			info = statLocalDir(localPath(e.Path))
@@ -217,7 +217,7 @@ func (a *App) previewLoadingDir(e vfs.Info) {
 			a.preview.dirInfo = &info
 			win.Invalidate()
 		})
-	}()
+	})
 }
 
 // statLocalDir 递归统计本地目录：子目录数、文件数、总大小。
@@ -343,7 +343,7 @@ func (a *App) previewLoadLocal(path string) {
 	kind := a.preview.kind
 	limit := a.previewTextLimitBytes()
 	win := a.win
-	go func() {
+	a.Safego("previewLoad2", func() {
 		switch kind {
 		case previewImage:
 			data, err := os.ReadFile(path)
@@ -402,7 +402,7 @@ func (a *App) previewLoadLocal(path string) {
 		default:
 			// unknown：预览卡片只显示信息，无需读文件
 		}
-	}()
+	})
 }
 
 // previewAsyncDownload 云端文件：经传输队列下到临时目录，入内容缓存后
@@ -411,7 +411,7 @@ func (a *App) previewAsyncDownload(e vfs.Info, key string) {
 	win := a.win
 	seq := a.previewSeq
 	ext := filepath.Ext(e.Name)
-	go func() {
+	a.Safego("previewLoad3", func() {
 		start := time.Now()
 		local, err := temp.Prepare(e.Size)
 		if err != nil {
@@ -451,7 +451,7 @@ func (a *App) previewAsyncDownload(e vfs.Info, key string) {
 			a.previewLoadLocal(cached)
 			win.Invalidate()
 		})
-	}()
+	})
 }
 
 // previewView 空格预览的模态卡片：文件名行 + 内容区 + 底部提示。

@@ -350,14 +350,14 @@ func (a *App) saveMCPSettings() {
 // pickStartDir 打开文件夹选择对话框，把结果填进启动目录输入框。
 func (a *App) pickStartDir() {
 	win := a.win
-	go func() {
+	a.Safego("pickStartDir", func() {
 		dirs, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择启动目录", Directory: true})
 		if err != nil || len(dirs) == 0 {
 			return
 		}
 		logf("[设置] 选择启动目录 %s", dirs[0])
 		win.Update(func() { a.startDirText = dirs[0] })
-	}()
+	})
 }
 
 func mustHome() string {
@@ -397,7 +397,7 @@ func (a *App) startupCloudSync() {
 		return
 	}
 	if a.cfg.VerifyThree() {
-		go func() {
+		a.Safego("startupVerifyThree", func() {
 			adds, dels, missing := a.verifyTree(ctx, ".", 3)
 			a.win.Update(func() {
 				if missing {
@@ -408,7 +408,7 @@ func (a *App) startupCloudSync() {
 				a.idxNotice = fmt.Sprintf("校验完成：新增 %d 项、移除 %d 项", adds, dels)
 				logf("[校验] 三层校验完成: +%d -%d", adds, dels)
 			})
-		}()
+		})
 	} else {
 		logf("[索引] 启动整树校验")
 		a.startIndexJob(true) // 整树校验：同一套拉取，只是不先清空
@@ -432,7 +432,7 @@ func (a *App) startIndexJob(verifyOnly bool) {
 		a.idxDone = 0
 		_ = a.store.StartIndexing(ctx)
 	}
-	go func() {
+	a.Safego("startIndexJob", func() {
 		defer cancel()
 		var items []vfs.Info
 		err := a.fs.Walk(ctx, ".", func(i vfs.Info) error {
@@ -454,7 +454,7 @@ func (a *App) startIndexJob(verifyOnly bool) {
 			}
 			a.idxJobDone(verifyOnly, err)
 		})
-	}()
+	})
 }
 
 // idxJobDone 索引/整树校验收尾：更新状态、留通知、刷新当前云端目录。

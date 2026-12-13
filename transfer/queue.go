@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -72,6 +73,20 @@ type Queue struct {
 }
 
 func NewQueue() *Queue { return &Queue{} }
+
+// Safego 跑 fn，panic 时记日志（stderr+文件）而不是崩进程——传输任务
+// 的意外 panic 不该带走整个应用。
+func (q *Queue) Safego(name string, fn func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logf("[队列] %s goroutine panic: %v\n%s", name, r, debug.Stack())
+				fmt.Fprintf(os.Stderr, "[transfer] panic in %s: %v\n%s\n", name, r, debug.Stack())
+			}
+		}()
+		fn()
+	}()
+}
 
 // SetConcurrency 设置上传/下载并发上限（配置项接线；0 或负数用默认 3）。
 // 123 盘并发 PUT 过高会触发服务端错误，必须限流。
@@ -234,7 +249,7 @@ func (q *Queue) EnqueueUploadBatch(local, remote string, size int64, conflict vf
 	q.mu.Unlock()
 	logf("[队列] 入队上传 #%d %s → %s size=%d batch=%d 删本地=%v", t.ID, local, remote, size, batch, deleteAfter)
 
-	go func() {
+	q.Safego("upload-run", func() {
 		slots := q.acquire("upload")
 		slots <- struct{}{} // 拿许可：超出并发的任务在此排队
 		q.runUpload(t, conflict)
@@ -242,7 +257,7 @@ func (q *Queue) EnqueueUploadBatch(local, remote string, size int64, conflict vf
 		if batch > 0 {
 			q.checkBatch(batch)
 		}
-	}()
+	})
 	q.notify()
 	return t
 }
@@ -361,12 +376,12 @@ func (q *Queue) EnqueueDownload(remote, local string, size int64) *Task {
 	q.mu.Unlock()
 	logf("[队列] 入队下载 #%d %s → %s size=%d", t.ID, remote, local, size)
 
-	go func() {
+	q.Safego("download-run", func() {
 		slots := q.acquire("download")
 		slots <- struct{}{}
 		q.runDownload(t)
 		<-slots
-	}()
+	})
 	q.notify()
 	return t
 }
@@ -653,10 +668,10 @@ func (q *Queue) CancelBatch(batch int) {
 	q.mu.Unlock()
 	for _, t := range pendings {
 		tt := t
-		go func() {
+		q.Safego("pending-cancel-done", func() {
 			q.taskDone(tt)
 			q.checkBatch(batch)
-		}()
+		})
 	}
 	for _, c := range cancels {
 		c()

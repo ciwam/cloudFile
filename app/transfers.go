@@ -85,7 +85,7 @@ func (a *App) openRemoteFile(e vfs.Info) {
 	win := a.win
 	key := filecache.Key(e)
 	ext := filepath.Ext(e.Name)
-	go func() {
+	a.Safego("openRemoteFile", func() {
 		start := time.Now()
 		if filecache.Has(key, ext) {
 			filecache.Touch(key, ext)
@@ -114,7 +114,7 @@ func (a *App) openRemoteFile(e vfs.Info) {
 			path = local
 		}
 		a.openLocalPath(path)
-	}()
+	})
 }
 
 // openLocalPath 用系统默认应用打开本地文件。
@@ -140,7 +140,7 @@ func (a *App) createDir() {
 	if side == "local" {
 		dir := a.local.cwd
 		target := filepath.Join(localPath(dir), name)
-		go func() {
+		a.Safego("createDirLocal", func() {
 			err := os.MkdirAll(target, 0o755)
 			a.win.Update(func() {
 				if err == nil {
@@ -151,7 +151,7 @@ func (a *App) createDir() {
 					a.local.loadErr = "创建失败: " + err.Error()
 				}
 			})
-		}()
+		})
 		return
 	}
 	dir := a.cloud.cwd
@@ -159,7 +159,7 @@ func (a *App) createDir() {
 	if dir != "." {
 		target = dir + "/" + name
 	}
-	go func() {
+	a.Safego("pickAndUpload", func() {
 		err := a.fs.MkdirAll(context.Background(), target)
 		a.win.Update(func() {
 			if err == nil {
@@ -172,7 +172,7 @@ func (a *App) createDir() {
 				a.cloud.loadErr = "创建失败: " + err.Error()
 			}
 		})
-	}()
+	})
 }
 
 // pickAndUpload 弹文件/文件夹选择框，加入上传队列。
@@ -180,7 +180,7 @@ func (a *App) createDir() {
 // 批量语义：文件夹内全部文件成功才删，任一失败本地全保留。
 func (a *App) pickAndUpload(dir bool, deleteAfter bool) {
 	win := a.win
-	go func() {
+	a.Safego("uploadDeleteConfirm", func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:    win,
 			Title:     "选择要上传的文件",
@@ -206,7 +206,7 @@ func (a *App) pickAndUpload(dir bool, deleteAfter bool) {
 			}
 			a.showTrans = true
 		})
-	}()
+	})
 }
 
 // confirmDeleteAfterUpload 用户确认"上传后删本地"，开始批量上传。
@@ -243,7 +243,7 @@ func (a *App) uploadAndDeleteAwait(batch int, localPaths []string) {
 		logf("[上传并删本地] batch=%d 全部成功，等待本地副本入废纸篓 耗时=%s", batch, time.Since(start).Round(time.Millisecond))
 		a.win.Update(func() { a.refreshPane(a.cloud) })
 		win := a.win
-		go func() {
+		a.Safego("uploadPathBatchDir", func() {
 			deadline := time.Now().Add(time.Minute)
 			for time.Now().Before(deadline) {
 				gone := true
@@ -260,7 +260,7 @@ func (a *App) uploadAndDeleteAwait(batch int, localPaths []string) {
 				time.Sleep(500 * time.Millisecond)
 			}
 			win.Update(func() { a.refreshPane(a.local) }) // 超时也刷新兜底
-		}()
+		})
 	})
 }
 
@@ -304,7 +304,7 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 		remote = remoteBase + "/" + name
 	}
 	if info.IsDir() {
-		go func() {
+		a.Safego("downloadToPaneDir", func() {
 			if err := a.fs.MkdirAll(context.Background(), remote); err != nil {
 				logf("[上传] 建目录失败 %s: %v（其下文件不再上传）", remote, err)
 				if batch > 0 {
@@ -328,7 +328,7 @@ func (a *App) uploadPathBatch(localPath, remoteBase string, batch int, deleteAft
 				}
 				a.uploadPathBatch(filepath.Join(localPath, e.Name()), remote, batch, del)
 			}
-		}()
+		})
 		return
 	}
 	if isJunkUploadName(name) {
@@ -381,7 +381,7 @@ func (a *App) startMigrate(delRemote bool) {
 	win := a.win
 	remotes := a.migratePaths
 	a.migratePaths = nil
-	go func() {
+	a.Safego("uploadAndDeleteAwait", func() {
 		dests, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择下载位置", Directory: true})
 		if err != nil || len(dests) == 0 {
 			logf("[下载] 取消选择位置（%d 项未下载）", len(remotes))
@@ -391,7 +391,7 @@ func (a *App) startMigrate(delRemote bool) {
 		// 遍历是网络操作（fs.List），不放 win.Update 里同步跑；
 		// 入队经 win.Update 投递，回迁删除在全部入队后启动
 		idsCh := make(chan []int, 1)
-		go func() {
+		a.Safego("downloadTree", func() {
 			var ids []int
 			a.win.Update(func() {
 				for _, remote := range remotes {
@@ -400,10 +400,10 @@ func (a *App) startMigrate(delRemote bool) {
 				a.showTrans = true
 			})
 			idsCh <- ids
-		}()
+		})
 		ids := <-idsCh
 		if delRemote {
-			go func() {
+			a.Safego("startMigrate", func() {
 				deadline := time.Now().Add(2 * time.Hour)
 				for time.Now().Before(deadline) {
 					if a.tq.ActiveCount() != 0 {
@@ -439,7 +439,7 @@ func (a *App) startMigrate(delRemote bool) {
 					return
 				}
 				logf("[回迁] 等待下载完成超时（2 小时），云端副本保留")
-			}()
+			})
 		}
-	}()
+	})
 }

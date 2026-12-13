@@ -75,7 +75,7 @@ func (a *App) refreshPane(p *pane) {
 	p.loadErr = ""
 	p.stale = false
 	cwd := p.snapshotCwd()
-	go func() {
+	a.Safego("refreshPane", func() {
 		entries, err := a.loadPane(p, cwd)
 		a.win.Update(func() {
 			if cwd == p.cwd { // 用户可能已切换目录
@@ -86,7 +86,7 @@ func (a *App) refreshPane(p *pane) {
 				}
 			}
 		})
-	}()
+	})
 }
 
 func (a *App) loadPane(p *pane, dir string) ([]vfs.Info, error) {
@@ -160,7 +160,7 @@ func (a *App) forceRefreshCloud(dir string) {
 	if vdir == "." {
 		vdir = ""
 	}
-	go func() {
+	a.Safego("forceRefreshCloud", func() {
 		start := time.Now()
 		cloud, err := a.fs.List(context.Background(), dir)
 		if err != nil {
@@ -182,7 +182,7 @@ func (a *App) forceRefreshCloud(dir string) {
 			a.cloud.chosen.Clear()
 			a.cloud.tableState = nil
 		})
-	}()
+	})
 }
 
 // entryVerify 一条待确认的缓存差异：云端与缓存不一致的路径及其状态与
@@ -198,7 +198,7 @@ type entryVerify struct {
 // 仍维持原状态才写缓存/删除并更新视图，期间静默。只追踪差异路径，
 // 确认落地即清除，追踪表不随浏览的目录数增长。
 func (a *App) verifyDirAsync(dir string) {
-	go func() {
+	a.Safego("verifyDirAsync", func() {
 		cloud, err := a.fs.List(context.Background(), dir)
 		if err != nil {
 			// 校验失败降级用缓存：UI 标注"未同步"（需求验收口径——
@@ -306,10 +306,10 @@ func (a *App) verifyDirAsync(dir string) {
 					next = at
 				}
 			}
-			go func() {
+			a.Safego("verifyRecheck", func() {
 				time.Sleep(time.Until(next))
 				a.verifyDirAsync(dir)
-			}()
+			})
 		}
 		a.mu.Unlock()
 
@@ -339,7 +339,7 @@ func (a *App) verifyDirAsync(dir string) {
 			}
 			a.cloud.entries = entries
 		})
-	}()
+	})
 }
 
 func sameEntries(a, b []vfs.Info) bool {
@@ -394,7 +394,7 @@ func (a *App) navigatePane(p *pane, dir string) {
 // searchPane 后台搜索某一栏。
 func (a *App) searchPane(p *pane) {
 	q := p.query
-	go func() {
+	a.Safego("searchPane", func() {
 		start := time.Now()
 		var hits []vfs.Info
 		if p.side == "cloud" {
@@ -415,7 +415,7 @@ func (a *App) searchPane(p *pane) {
 			p.searching = true
 			a.searchPane(p)
 		})
-	}()
+	})
 }
 
 func searchLocal(dir, q string) []vfs.Info {
@@ -490,7 +490,7 @@ func (a *App) dirSize(p *pane, e vfs.Info) (int64, bool) {
 	a.dirMu.Unlock()
 
 	side, path, win := p.side, e.Path, a.win
-	go func() {
+	a.Safego("dirSize", func() {
 		var info previewDirInfo
 		if side == "local" {
 			info = statLocalDir(localPath(path))
@@ -501,7 +501,7 @@ func (a *App) dirSize(p *pane, e vfs.Info) (int64, bool) {
 		a.dirSizes[key] = info.size
 		a.dirMu.Unlock()
 		win.Update(func() {}) // 触发重绘，让 "…" 换成数字
-	}()
+	})
 	return 0, false
 }
 
