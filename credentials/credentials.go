@@ -61,12 +61,25 @@ func Open(cs *cache.Store) (*Store, error) {
 // 开发模式（CLOUDFILE_KEY_FILE=1）改存本地文件：dev watch 每次重编译
 // 二进制变化，Keychain ACL 按二进制身份放行，会每次弹"允许访问"授权框
 // 打断启动；文件密钥与缓存库同目录（0600），生产 .app 仍走 Keychain。
+//
+// 只在确认"没有密钥"（ErrSecretNotFound）时才生成新密钥。读取被拒绝、
+// 存储不可用等错误必须原样返回——静默换新密钥会让所有旧密文永久无法
+// 解密（数据级丢失），调用方据此给用户恢复入口。
 func loadOrCreateKey() ([]byte, error) {
 	if os.Getenv("CLOUDFILE_KEY_FILE") == "1" {
 		return loadOrCreateKeyFile()
 	}
-	if b, err := mygo.Secrets.Get(secretKey); err == nil && len(b) == 32 {
+	b, err := mygo.Secrets.Get(secretKey)
+	switch {
+	case err == nil && len(b) == 32:
 		return b, nil
+	case err == nil:
+		// 存量密钥长度异常：不覆盖，报告出来让用户决策
+		return nil, fmt.Errorf("系统存储中的密钥长度异常（%d 字节，应为 32），不覆盖以免旧数据无法解密", len(b))
+	case errors.Is(err, mygo.ErrSecretNotFound):
+		// 真没有：生成新密钥
+	default:
+		return nil, fmt.Errorf("读取系统密钥失败: %w", err)
 	}
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
@@ -91,17 +104,32 @@ func keyFilePath() (string, error) {
 	return filepath.Join(p, "key.bin"), nil
 }
 
+// KeyFilePath 文件模式（CLOUDFILE_KEY_FILE=1）密钥路径，重置流程用。
+func KeyFilePath() (string, error) { return keyFilePath() }
+
+// DeleteSystemKey 删除系统存储中的主密钥（重置流程用；文件模式不适用）。
+func DeleteSystemKey() error {
+	return mygo.Secrets.Delete(secretKey)
+}
+
 // loadOrCreateKeyFile 文件密钥：没有则先试从 Keychain 迁移（可能弹一次
-// 授权框），再不行生成新密钥写入文件。
+// 授权框），再不行生成新密钥写入文件。密钥文件存在但损坏（长度不对）
+// 时报错而非轮换——换新钥会让旧密文全部无法解密。
 func loadOrCreateKeyFile() ([]byte, error) {
 	path, err := keyFilePath()
 	if err != nil {
 		return nil, err
 	}
-	if b, err := os.ReadFile(path); err == nil && len(b) == 32 {
+	b, err := os.ReadFile(path)
+	switch {
+	case err == nil && len(b) == 32:
 		return b, nil
+	case err == nil:
+		return nil, fmt.Errorf("密钥文件损坏（%d 字节，应为 32）: %s，请走重置流程", len(b), path)
+	case !os.IsNotExist(err):
+		return nil, fmt.Errorf("读取密钥文件失败: %w", err)
 	}
-	// 文件没有：先试 Keychain 里的（迁移，不再依赖它）
+	// 文件不存在：先试 Keychain 里的（迁移，不再依赖它）
 	if b, err := mygo.Secrets.Get(secretKey); err == nil && len(b) == 32 {
 		if err := os.WriteFile(path, b, 0o600); err != nil {
 			return nil, err
