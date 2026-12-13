@@ -177,6 +177,21 @@ func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName stri
 	a.tq.SetConcurrency(cfg.UploadConcurrency, cfg.DownloadConcurrency)
 	temp.Cleanup(cfg.TempFileDays) // 启动时清崩溃残留与过期临时文件
 	defer temp.CleanupAll()        // 退出清空
+	// 长驻会话期间每 6 小时清理一次超期临时文件（此前只在启动时跑一次，
+	// 挂机几天临时目录会一直占着盘）。quitCh 在 Run 返回时关闭，清扫
+	// goroutine 随之退出。
+	quitCh := make(chan struct{})
+	defer close(quitCh)
+	a.Safego("tempSweeper", func() {
+		for {
+			select {
+			case <-quitCh:
+				return
+			case <-time.After(6 * time.Hour):
+				temp.Cleanup(cfg.TempFileDays)
+			}
+		}
+	})
 	// 单实例锁：两个实例共写同一 SQLite 缓存库会互相损坏（modernc/sqlite
 	// 无跨进程写锁保护）。拿到锁的实例继续跑，后启动的把命令行交给
 	// 第一实例后退出。锁按应用名识别，先固定名避免 dev/打包名不一致。
