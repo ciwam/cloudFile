@@ -28,8 +28,10 @@ deploy/build.sh run            # 开发模式直接打开窗口测试
 1. 打开「允许 AI 代理连接」开关
 2. 端口默认 `27879`，可修改，保存后即时生效
 
-安全模型：仅监听 `127.0.0.1`，校验 Origin，会话令牌每次应用启动重新
-生成，写入 `~/Library/Caches/cloudFile/mcp-token`（0600，仅当前用户可读）。
+安全模型：仅监听 `127.0.0.1`，校验 Origin，连接令牌首次生成后持久化到
+`~/Library/Caches/cloudFile/mcp-token`（0600，仅当前用户可读），跨启动
+稳定——客户端配置一次即可，重启应用不失效。泄露时在设置面板点「重新
+生成」主动轮换（旧令牌立即失效，新值自动进剪贴板）。
 
 ### 2. 给 Claude Code 安装
 
@@ -56,8 +58,9 @@ claude mcp add --transport http cloudFile "http://127.0.0.1:27879/mcp" --header 
 
 模板见 [deploy/mcp/cloudfile-mcp.json](deploy/mcp/cloudfile-mcp.json)。
 
-> **注意**：应用每次重启令牌都会变，安装配置需要随之更新（重新执行
-> 上面的 `claude mcp add` 命令，或替换配置文件里的令牌）。
+> **提示**：令牌跨启动稳定，配置一次即可。令牌也可在应用设置
+> （扩展 → AI → 连接令牌）里查看/复制；怀疑泄露时点「重新生成」，
+> 然后更新客户端配置里的令牌。
 
 ### 工具清单
 
