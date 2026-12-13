@@ -567,10 +567,11 @@ func (a *App) setupDrop(c *ui.Context, p *pane, col ui.Element) {
 // ---------- 文件操作 ----------
 
 // cloudDragLimit 单个云端文件拖出到 Finder 的大小上限（手势开始时同步
-// 下载进临时文件，大文件会卡住拖拽；更大文件走右键下载）。
+// 下载进临时文件，下载期间指针一移动就被判为拖拽、吞掉点击——上限越低
+// 误伤点击的概率越小；更大文件走右键下载）。
 // 文件夹不支持拖出（要同步递归下载整棵树）：用户 2026-12-13 决定先不做，
 // 文件夹导出走右键下载。
-const cloudDragLimit = 20 << 20
+const cloudDragLimit = 1 << 20
 
 // setupCloudDragOut 云端文件行拖出到 Finder：DragDataFrom 的回调在拖拽
 // 手势真正开始（移动过阈值）后才跑——此刻把文件下载到应用临时目录再以
@@ -585,7 +586,7 @@ func (a *App) setupCloudDragOut(c *ui.Context, cell ui.Element, e vfs.Info) {
 		a.selfDragOut = true
 		logf("[拖出] %s size=%d", e.Path, e.Size)
 		if e.Size > cloudDragLimit {
-			logf("[拖出] %s 超过 20MB，请用右键下载", e.Path)
+			logf("[拖出] %s 超过 1MB，请用右键下载", e.Path)
 			return transfer.Data{}
 		}
 		tmp, err := temp.Prepare(e.Size)
