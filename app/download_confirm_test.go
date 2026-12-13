@@ -152,6 +152,21 @@ func TestDownloadTreeSingleFile(t *testing.T) {
 	if len(ids) != 1 {
 		t.Fatalf("单文件应入队 1 个任务, got %d", len(ids))
 	}
+	// 等任务到终态再返回：队列 goroutine 仍握着 dest 目录里的文件时
+	// TempDir 清理会随机失败（目录非空）
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ts := a.tq.Tasks()
+		if len(ts) == 1 {
+			switch ts[0].State {
+			case transfer.StateDone, transfer.StateFailed, transfer.StateCanceled:
+			}
+			if ts[0].State == transfer.StateDone || ts[0].State == transfer.StateFailed {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	tasks := a.tq.Tasks()
 	if len(tasks) != 1 || tasks[0].Remote != "Filestash.dmg" || tasks[0].Local != dest {
 		t.Fatalf("任务参数不对: %+v", tasks)
