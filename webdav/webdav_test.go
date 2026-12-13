@@ -156,3 +156,61 @@ func TestPutPreconditionFailedSurfaces(t *testing.T) {
 		t.Fatalf("412 错误信息应说明原因, got %v", err)
 	}
 }
+
+// TestWalkTruncatedBodyFallsBack：infinity 响应 body 中途截断（XML 解析
+// 失败）时应回退逐层遍历而不是把错误抛给上层——infinity 大响应最容易
+// 半途而废，逐层短请求大概率成功。
+func TestWalkTruncatedBodyFallsBack(t *testing.T) {
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Depth") == "infinity" {
+			// 207 响应头正常，body 截断（非法 XML）
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(207)
+			io.WriteString(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/webdav`) // 未闭合
+			return
+		}
+		if r.Method == "PROPFIND" { // Depth:1 逐层
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(207)
+			io.WriteString(w, propfindResp)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	var seen []string
+	err := fs.Walk(context.Background(), "dir", func(i vfs.Info) error {
+		seen = append(seen, i.Path)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("截断 body 应回退逐层成功, got %v", err)
+	}
+	if len(seen) != 1 || !strings.HasSuffix(seen[0], "a.txt") {
+		t.Fatalf("回退后应遍历到 a.txt, got %v", seen)
+	}
+}
+
+// TestPutOverwriteEtagMismatchSurfaces：覆盖后云端 ETag 未变化（服务器
+// 忽略条件写且覆盖未真正生效的模拟）时，Put 报错不静默返回成功。
+func TestPutOverwriteEtagMismatchSurfaces(t *testing.T) {
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			// 始终返回同一个旧 ETag：PUT 后回读仍是旧值
+			w.WriteHeader(207)
+			io.WriteString(w, `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/webdav/f.txt</d:href><d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength><d:resourcetype/><d:getetag>"stale-etag"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`)
+		case "PUT":
+			w.WriteHeader(201)
+		}
+	})
+	_, err := fs.Put(context.Background(), "f.txt", strings.NewReader("abc"), 3, vfs.ConflictOverwrite)
+	if err == nil {
+		t.Fatal("覆盖后 ETag 未变化必须报错（服务器忽略 If-Match 的兜底校验）")
+	}
+	if !strings.Contains(err.Error(), "覆盖可能未生效或被并发修改") {
+		t.Fatalf("错误信息应说明原因, got %v", err)
+	}
+}

@@ -199,17 +199,28 @@ func (f *FS) doOnce(ctx context.Context, method, path string, depth string, body
 
 // statusError 带状态码的语义错误（statusErr 返回）；调用方按 code 精确
 // 判断失败类别（如 Walk 只对"不支持"类回退），不必解析错误文本。
+// code=-1 表示响应头正常但 body 解析/读取失败（parseErr 持有原因）。
 type statusError struct {
 	method, path string
 	code         int
+	parseErr     error
 }
 
 func (e *statusError) Error() string {
-	switch e.code {
-	case http.StatusForbidden:
+	switch {
+	case e.code == -1:
+		return fmt.Sprintf("webdav: 解析 %s %s 响应失败: %v", e.method, e.path, e.parseErr)
+	case e.code == http.StatusForbidden:
 		return fmt.Sprintf("webdav: %s %s -> HTTP 403（检查流量额度/会员状态/应用密码权限）", e.method, e.path)
 	}
 	return fmt.Sprintf("webdav: %s %s -> HTTP %d", e.method, e.path, e.code)
+}
+
+func (e *statusError) Unwrap() error {
+	if e.code == -1 {
+		return e.parseErr
+	}
+	return nil
 }
 
 // statusErr 非 2xx 的错误映射。403（无流量额度/权限）单独说明常见原因。
@@ -220,7 +231,7 @@ func (f *FS) statusErr(method, path string, code int) error {
 	case http.StatusConflict:
 		return vfs.ErrNotExist // 父目录不存在，123 盘返回 409
 	}
-	return &statusError{method, path, code}
+	return &statusError{method: method, path: path, code: code}
 }
 
 // propfind 解析 multistatus 响应。keepSelf=false 时剔除基准路径自身（Depth:1 列目录用）；
@@ -250,7 +261,10 @@ func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([
 		} `xml:"response"`
 	}
 	if err := xml.NewDecoder(resp.Body).Decode(&ms); err != nil {
-		return nil, fmt.Errorf("webdav: 解析 PROPFIND 响应: %w", err)
+		// 响应头已返回后 body 中途截断/非法 XML：包成 statusError（0 码
+		// 之外的独立类型）供 Walk 判断回退——infinity 大响应最容易半途
+		// 而废，此时逐层短请求大概率成功，直接报错会让索引整体失败
+		return nil, &statusError{method: "PROPFIND", path: path, code: -1, parseErr: err}
 	}
 	// Depth:0 响应 href 是目标自身；Depth:1 第一个 href 是目录自身。
 	// 基准取请求路径自身（去尾斜杠），DirSelf 控制 rel 为空（仅 Depth:0 目录）时是否保留。
@@ -389,6 +403,9 @@ func (f *FS) List(ctx context.Context, path string) ([]vfs.Info, error) {
 func walkFallbackErr(err error) bool {
 	var se *statusError
 	if errors.As(err, &se) {
+		if se.code == -1 {
+			return true // 响应头正常但 body 截断/解析失败：逐层短请求大概率成功
+		}
 		return se.code == http.StatusBadRequest || se.code == http.StatusForbidden ||
 			se.code == http.StatusNotImplemented
 	}
@@ -505,9 +522,10 @@ func (f *FS) Put(ctx context.Context, path string, r io.Reader, size int64, conf
 	}
 	req.ContentLength = size
 	// If-Match 条件写：覆盖语义下把 resolveConflict 时看到的 ETag 交给
-	// 服务器原子校验。检查与写入之间若被别人改过（ETag 变了/文件删了），
-	// 服务器返回 412 而不是静默覆盖（TOCTOU）。ETag 不可用（服务器没回
-	// 或一致性窗口内还没生成）时退回无条件写——弱保证好过误拦正常上传。
+	// 服务器原子校验（TOCTOU 防护，RFC 7232）。
+	// 注意：123 盘实测完全忽略 If-Match（带虚构 ETag 也返回 201），此保护
+	// 只对遵守条件请求的其他 WebDAV 后端生效；123 盘上的覆盖校验靠下方
+	// If-None-Match 探测与 ETag 回读比对兜底。ETag 不可用时退回无条件写。
 	if conflict == vfs.ConflictOverwrite && existingETag != "" {
 		req.Header.Set("If-Match", `"`+existingETag+`"`)
 	}
@@ -530,6 +548,17 @@ func (f *FS) Put(ctx context.Context, path string, r io.Reader, size int64, conf
 	}
 	if info.Size != size {
 		return nil, fmt.Errorf("webdav: 上传校验大小不一致 %s: 本地 %d, 云端 %d", finalPath, size, info.Size)
+	}
+	// ETag 回读比对（If-Match 的替代防线）：覆盖语义下云端已有 ETag 时，
+	// 若写入前后 ETag 没变，说明覆盖没有真正落到文件上——要么服务器忽略
+	// 条件写后被第三方抢先改回，要么写入了别的对象。123 盘 PUT 后 ETag
+	// 稳定且内容变更必然换 ETag（实测），此比对在主后端有效。
+	// 一致性窗口内（刚 PUT 完）ETag 可能尚未更新，等 1s 复查过一次再判。
+	if conflict == vfs.ConflictOverwrite && existingETag != "" && info.ETag != "" && info.ETag == existingETag {
+		time.Sleep(time.Second)
+		if re, err := f.Stat(ctx, finalPath); err == nil && re.ETag == existingETag {
+			return nil, fmt.Errorf("webdav: 覆盖校验失败 %s: 云端 ETag 未变化，覆盖可能未生效或被并发修改", finalPath)
+		}
 	}
 	return info, nil
 }

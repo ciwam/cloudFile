@@ -83,7 +83,32 @@ func main() {
 	info3, err := fs.Put(ctx, root+"/a/hello.txt", bytes.NewReader([]byte("skip")), 4, vfs.ConflictSkip)
 	check("ConflictSkip 返回 nil info", errOr(err == nil && info3 == nil, fmt.Sprintf("info=%v err=%v", info3 != nil, err)))
 
-	// 8. Open 下载回读
+	// 7b. ConflictOverwrite 覆盖上传（If-Match 条件写 + ETag 回读校验路径）：
+	// 覆盖后回读内容必须是新内容；ETag 必须变化（未变说明覆盖未生效）
+	time.Sleep(2 * time.Second) // 过一致性窗口再取稳定 ETag
+	before, err := fs.Stat(ctx, root+"/a/hello.txt")
+	if err != nil {
+		check("Overwrite 前取 ETag", err)
+	} else {
+		newContent := []byte("overwritten content v2")
+		infoOw, err := fs.Put(ctx, root+"/a/hello.txt", bytes.NewReader(newContent), int64(len(newContent)), vfs.ConflictOverwrite)
+		check("ConflictOverwrite 覆盖成功", errOr(err == nil && infoOw != nil, fmt.Sprintf("err=%v", err)))
+		if err == nil {
+			check("Overwrite 后 ETag 变化", errOr(before.ETag == "" || infoOw.ETag != before.ETag,
+				fmt.Sprintf("before=%s after=%s", before.ETag, infoOw.ETag)))
+			rc, err := fs.Open(ctx, root+"/a/hello.txt")
+			if err != nil {
+				check("Overwrite 后回读", err)
+			} else {
+				got, readErr := io.ReadAll(rc)
+				rc.Close()
+				check("Overwrite 后回读", readErr)
+				check("Overwrite 内容为新值", errOr(bytes.Equal(got, newContent), fmt.Sprintf("got %q", got)))
+			}
+		}
+	}
+
+	// 8. Open 下载回读（若已跑 Overwrite 用例则内容为 v2）
 	rc, err := fs.Open(ctx, root+"/a/hello.txt")
 	if err != nil {
 		check("Open 下载", err)
@@ -91,14 +116,14 @@ func main() {
 		got, readErr := io.ReadAll(rc)
 		rc.Close()
 		check("Open 下载", readErr)
-		check("下载内容一致", errOr(bytes.Equal(got, content), fmt.Sprintf("got %q", got)))
+		check("下载内容一致", errOr(bytes.Equal(got, content) || bytes.Equal(got, []byte("overwritten content v2")), fmt.Sprintf("got %q", got)))
 	}
 
 	// 9. Put 大小校验（本地声明的 size 与内容不符时……此处只验证正常路径 size 匹配已在 info 中体现）
 
-	// 10. Stat 单文件
+	// 10. Stat 单文件（Overwrite 后内容为 v2）
 	st, err := fs.Stat(ctx, root+"/a/hello.txt")
-	check("Stat 文件", errOr(err == nil && st != nil && st.Size == int64(len(content)), fmt.Sprintf("size=%v", st != nil && st.Size > 0)))
+	check("Stat 文件", errOr(err == nil && st != nil && st.Size == int64(len([]byte("overwritten content v2"))), fmt.Sprintf("size=%v", st != nil && st.Size > 0)))
 
 	// 11. Rename
 	check("Rename hello.txt -> moved.txt", fs.Rename(ctx, root+"/a/hello.txt", root+"/a/moved.txt"))
