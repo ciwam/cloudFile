@@ -53,6 +53,7 @@ type Task struct {
 	StartedAt   time.Time
 	ResultETag  string // 上传完成后的云端 ETag（写穿缓存用）
 	FinalRemote string // 上传实际落点（ConflictRename 改名后与 Remote 不同；写穿用）
+	Speed       int64  // 当前瞬时速度（字节/秒，滑动窗口 2s）
 }
 
 // Queue 传输队列。
@@ -433,8 +434,8 @@ func (q *Queue) runUpload(t *Task, conflict vfs.Conflict) {
 	}
 	defer f.Close()
 
-	progress := &progressReader{r: f, total: t.Size, onProgress: func(done int64) {
-		q.setTask(t.ID, func(t2 *Task) { t2.Done = done })
+	progress := &progressReader{r: f, total: t.Size, onProgress: func(done int64, sp int64) {
+		q.setTask(t.ID, func(t2 *Task) { t2.Done = done; t2.Speed = sp })
 	}}
 	info, err := q.fs.Put(ctx, t.Remote, progress, t.Size, conflict)
 	if err != nil {
@@ -546,8 +547,8 @@ func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	pr := &progressReader{r: rc, total: t.Size, onProgress: func(done int64) {
-		q.setTask(t.ID, func(t2 *Task) { t2.Done = done })
+	pr := &progressReader{r: rc, total: t.Size, onProgress: func(done int64, sp int64) {
+		q.setTask(t.ID, func(t2 *Task) { t2.Done = done; t2.Speed = sp })
 	}}
 	n, copyErr := io.Copy(dst, pr)
 	closeErr := dst.Close()
@@ -763,8 +764,11 @@ type progressReader struct {
 	r          io.Reader
 	total      int64
 	done       int64
-	onProgress func(int64)
+	onProgress func(int64, int64) // (已传字节, 瞬时速度字节/秒)
 	lastTick   time.Time
+	// 瞬时速度：滑动窗口（最近 2s 的字节数/时间），全程平均在长任务上失真
+	winDone  int64
+	winStart time.Time
 }
 
 func (p *progressReader) Read(b []byte) (int, error) {
@@ -773,11 +777,40 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	}
 	n, err := p.r.Read(b)
 	p.done += int64(n)
-	if time.Since(p.lastTick) > 100*time.Millisecond && p.onProgress != nil {
-		p.lastTick = time.Now()
-		p.onProgress(p.done)
+	now := time.Now()
+	if p.winStart.IsZero() {
+		p.winStart = now
+	}
+	p.winDone += int64(n)
+	if p.onProgress != nil {
+		// 定期上报滑动窗口进度；Read 返回 err（含 io.EOF）时立即上报，
+		// 否则最后 100ms 内的尾部进度不上报，进度条停在 99%
+		if time.Since(p.lastTick) > 100*time.Millisecond || err != nil {
+			p.lastTick = now
+			p.onProgress(p.done, p.speed())
+		}
 	}
 	return n, err
+}
+
+// speed 当前瞬时速度（字节/秒）：滑动窗口最近 2s 的平均。窗口不足
+// 250ms 时返回 0（刚开始，样本太少）。
+func (p *progressReader) speed() int64 {
+	if p.winStart.IsZero() {
+		return 0
+	}
+	secs := time.Since(p.winStart).Seconds()
+	if secs < 0.25 {
+		return 0
+	}
+	if secs > 2 {
+		// 窗口超过 2s：只取最近 2s 的增量——重置窗口起点，保留比例
+		frac := 2 / secs
+		p.winDone = int64(float64(p.winDone) * frac)
+		p.winStart = time.Now().Add(-2 * time.Second)
+		secs = 2
+	}
+	return int64(float64(p.winDone) / secs)
 }
 
 var _ = fmt.Sprintf

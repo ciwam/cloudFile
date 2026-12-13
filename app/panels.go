@@ -49,9 +49,7 @@ func (a *App) transferPanel(c *ui.Context) {
 						if tk.Size > 0 {
 							totalSize += tk.Size
 							totalDone += tk.Done
-							if secs := time.Since(tk.StartedAt).Seconds(); secs > 1 && tk.Done > 0 {
-								speedBps += float64(tk.Done) / secs
-							}
+							speedBps += float64(tk.Speed) // 瞬时速度（滑动窗口）
 						}
 					case transfer.StatePending:
 						totalSize += tk.Size
@@ -211,16 +209,24 @@ func (a *App) transState(tk transfer.Task, t *ui.Theme) (string, ui.Color) {
 	}
 }
 
-// transSpeed 任务进行中的传输速度（基于 StartedAt 平均速度）。
+// transSpeed 任务进行中的传输速度：用队列上报的瞬时速度（滑动窗口 2s），
+// 比全程平均更真实；尚未有速度样本（刚开始 250ms 内）退回百分比显示。
 func (a *App) transSpeed(tk transfer.Task) string {
-	if tk.StartedAt.IsZero() || tk.Done <= 0 {
+	if tk.Speed > 0 {
+		pct := 0.0
+		if tk.Size > 0 {
+			pct = float64(tk.Done) / float64(tk.Size) * 100
+		}
+		return fmt.Sprintf("%s/s · %.0f%%", a.fmtSize(tk.Speed), pct)
+	}
+	if tk.StartedAt.IsZero() || tk.Done <= 0 || tk.Size <= 0 {
 		return ""
 	}
 	secs := time.Since(tk.StartedAt).Seconds()
 	if secs < 1 {
 		return ""
 	}
-	return fmt.Sprintf("%s/s · %.0f%%", a.fmtSize(int64(float64(tk.Done)/secs)), float64(tk.Done)/float64(tk.Size)*100)
+	return fmt.Sprintf("%.0f%%", float64(tk.Done)/float64(tk.Size)*100)
 }
 
 // historyPanel 底部传输记录面板：已完成/失败/取消的任务（最新在前）。
