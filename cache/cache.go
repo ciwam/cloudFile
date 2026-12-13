@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -263,11 +264,18 @@ func (s *Store) HasDir(ctx context.Context, dir string) (bool, error) {
 }
 
 // Search 按名称模糊搜索（LIKE，含子目录）。
+// escapeLike 把用户输入转义成 LIKE 字面量：% 和 _ 在 LIKE 里是通配符，
+// 不转义的话搜 "100%" 会命中 "100x" 这类。ESC 指定反斜杠为转义符。
+func escapeLike(q string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(q)
+}
+
 func (s *Store) Search(ctx context.Context, query string) ([]vfs.Info, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT path, name, size, is_dir, mod_time, etag FROM entries
-WHERE name LIKE '%' || ? || '%' COLLATE NOCASE
-ORDER BY is_dir DESC, name LIMIT 500`, query)
+WHERE name LIKE '%' || ? || '%' ESCAPE '\' COLLATE NOCASE
+ORDER BY is_dir DESC, name LIMIT 500`, escapeLike(query))
 	if err != nil {
 		return nil, err
 	}
@@ -361,11 +369,15 @@ func (s *Store) GetMeta(ctx context.Context, key string) (string, error) {
 	return s.getMeta(ctx, key)
 }
 
-// CleanTombstones 清理超过 maxAge 的墓碑（防表无限增长）。
-func (s *Store) CleanTombstones(ctx context.Context, maxAge time.Duration) error {
-	_, err := s.db.ExecContext(ctx,
+// CleanTombstones 清理超过 maxAge 的墓碑（防表无限增长），返回删除行数。
+func (s *Store) CleanTombstones(ctx context.Context, maxAge time.Duration) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
 		`DELETE FROM tombstones WHERE deleted_at <= ?`, time.Now().Add(-maxAge).Unix())
-	return err
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // SyncAll 用云端整树快照做一次差量同步（单事务，防半库）：

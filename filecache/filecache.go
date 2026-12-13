@@ -9,10 +9,17 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wangs/cloudFile/vfs"
 )
+
+// mu 串行化 Finalize/evict：多个传输任务同时完成会并发进缓存目录，
+// 无锁时 evict 的 ReadDir+Remove 可能删掉另一个 goroutine 刚 Finalize
+// 正要返回给调用方打开的文件。Has/Touch/Path 只碰固定键的单文件，
+// 语义天然安全（Touch 读不到不算错误），不进锁。
+var mu sync.Mutex
 
 // maxBytes 缓存总大小上限；超出按最旧访问时间淘汰。
 var maxBytes int64 = 500 << 20
@@ -95,6 +102,8 @@ func Finalize(key, ext, src string) (string, error) {
 		return src, nil
 	}
 	dst := Path(key, ext)
+	mu.Lock()
+	defer mu.Unlock()
 	if err := os.Rename(src, dst); err != nil {
 		// 跨盘或目标被占：退回复制
 		data, rerr := os.ReadFile(src)
@@ -111,6 +120,7 @@ func Finalize(key, ext, src string) (string, error) {
 }
 
 // evict 超过上限时按访问时间从旧到新删除，直到回到上限以内。
+// 调用方必须持有 mu。
 func evict() {
 	entries, err := os.ReadDir(dir())
 	if err != nil {

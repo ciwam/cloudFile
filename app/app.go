@@ -418,6 +418,23 @@ func localPath(vpath string) string {
 //     "tree" 整树一次拉取做差量同步。跑完在索引面板留通知。
 func (a *App) startupCloudSync() {
 	ctx := context.Background()
+	// 墓碑清理：超过 1 天的墓碑行删除（PROPFIND 残留窗口分钟级，1 天
+	// 余量充足），防 tombstones 表无限增长。启动清一次 + 长驻每 6 小时。
+	if n, err := a.store.CleanTombstones(ctx, 24*time.Hour); err != nil {
+		logf("[索引] 墓碑清理失败: %v", err)
+	} else {
+		logf("[索引] 墓碑清理完成: %d 行", n)
+	}
+	a.Safego("tombstoneSweeper", func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(6 * time.Hour):
+				_, _ = a.store.CleanTombstones(ctx, 24*time.Hour)
+			}
+		}
+	})
 	if a.store.LastIndexed(ctx).IsZero() || a.store.IndexInterrupted(ctx) {
 		logf("[索引] 缓存为空或上次中断，启动全量索引")
 		a.startIndexJob(false)
