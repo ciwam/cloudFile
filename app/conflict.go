@@ -149,39 +149,47 @@ func (a *App) enqueueUploadPlan(pu *pendingUpload, choice string, fallback strin
 	}
 	logf("[上传] 冲突策略 %v，入队 %d 项 batch=%d", policy, len(pu.files), pu.batch)
 
-	// 目录仍需 MkdirAll（此前在遍历时做）；文件逐个入队
-	for _, f := range pu.files {
-		if f.missing {
-			logf("[上传] 入队失败 %s: 本地文件不存在", f.localPath)
-			if pu.batch > 0 {
-				a.tq.EnqueueFailed(filepath.Base(f.remote), pu.batch, os.ErrNotExist)
-			}
-			continue
-		}
-		if f.isDir {
-			a.Safego("uploadMkdir", func() {
-				if err := a.fs.MkdirAll(context.Background(), f.remote); err != nil {
-					logf("[上传] 建目录失败 %s: %v", f.remote, err)
-					if pu.batch > 0 {
-						a.tq.EnqueueFailed(filepath.Base(f.remote), pu.batch, fmt.Errorf("目录创建失败: %w", err))
-					}
-					return
-				}
-				_ = a.store.Put(context.Background(), vfs.Info{Path: f.remote, Name: filepath.Base(f.remote), IsDir: true, ModTime: f.modTime})
-			})
-			continue
-		}
-		a.tq.EnqueueUploadBatch(f.localPath, f.remote, f.size, policy, pu.deleteAfter, pu.batch)
-	}
-	if pu.deleteAfter {
-		var locals []string
+	// 目录先建齐再入队文件：MkdirAll 与文件 PUT 并发跑时父目录未建完
+	// 文件先到，123 盘返 409（父目录不存在），批量上传偶发部分失败。
+	// 全部目录同步建完（一个 goroutine 顺序执行）后文件才入队。
+	a.Safego("uploadMkdirAll", func() {
 		for _, f := range pu.files {
-			if !f.isDir {
-				locals = append(locals, f.localPath)
+			if f.missing || !f.isDir {
+				continue
 			}
+			if err := a.fs.MkdirAll(context.Background(), f.remote); err != nil {
+				logf("[上传] 建目录失败 %s: %v（其下文件不再上传）", f.remote, err)
+				if pu.batch > 0 {
+					a.tq.EnqueueFailed(filepath.Base(f.remote), pu.batch, fmt.Errorf("目录创建失败: %w", err))
+				}
+				continue
+			}
+			_ = a.store.Put(context.Background(), vfs.Info{Path: f.remote, Name: filepath.Base(f.remote), IsDir: true, ModTime: f.modTime})
 		}
-		a.uploadAndDeleteAwait(pu.batch, locals)
-	}
+		// 目录全部就绪，文件入队
+		for _, f := range pu.files {
+			if f.missing {
+				logf("[上传] 入队失败 %s: 本地文件不存在", f.localPath)
+				if pu.batch > 0 {
+					a.tq.EnqueueFailed(filepath.Base(f.remote), pu.batch, os.ErrNotExist)
+				}
+				continue
+			}
+			if f.isDir {
+				continue
+			}
+			a.tq.EnqueueUploadBatch(f.localPath, f.remote, f.size, policy, pu.deleteAfter, pu.batch)
+		}
+		if pu.deleteAfter {
+			var locals []string
+			for _, f := range pu.files {
+				if !f.isDir {
+					locals = append(locals, f.localPath)
+				}
+			}
+			a.uploadAndDeleteAwait(pu.batch, locals)
+		}
+	})
 	a.showTrans = true
 	if a.win != nil { // headless 测试无窗口
 		a.win.Invalidate()
