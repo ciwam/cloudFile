@@ -51,7 +51,7 @@ type uploadFile struct {
 func (a *App) planUpload(paths []string, base string, batch int, deleteAfter bool) {
 	a.Safego("planUpload", func() {
 		pu, conflicts := a.collectPlan(paths, base, batch, deleteAfter)
-		a.win.Update(func() {
+		apply := func() {
 			if len(conflicts) == 0 {
 				a.enqueueUploadPlan(pu, "", "rename")
 				return
@@ -62,7 +62,12 @@ func (a *App) planUpload(paths []string, base string, batch int, deleteAfter boo
 			a.conflictChoice = "rename" // 默认最安全
 			a.conflictApplyAll = true
 			a.showConflict = true
-		})
+		}
+		if a.win == nil { // headless 测试：无窗口，Update 投递无人消费
+			apply()
+			return
+		}
+		a.win.Update(apply)
 	})
 }
 

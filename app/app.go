@@ -426,6 +426,9 @@ func (a *App) wireMCP(cfg *config.Config) {
 // mcpTokenDisplay 设置面板展示的令牌：完整的太长，显示前 8 位 + 省略号
 // （复制按钮给完整值）。
 func (a *App) mcpTokenDisplay() string {
+	if a.mcpSrv == nil {
+		return "（未启动）"
+	}
 	tok := a.mcpSrv.Token()
 	if tok == "" {
 		return "（未启动）"

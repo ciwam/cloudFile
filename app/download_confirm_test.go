@@ -20,6 +20,9 @@ import (
 type dlCaptureFS struct {
 	deleteCaptureFS
 	opened chan string
+	// statMissing 为 true 时 Stat 返回 ErrNotExist（上传用例：云端无同名，
+	// 无冲突直接入队）；默认返回恒存在的 Info（下载用例需要目标存在）。
+	statMissing bool
 }
 
 func (f *dlCaptureFS) Open(_ context.Context, path string) (io.ReadCloser, error) {
@@ -27,6 +30,9 @@ func (f *dlCaptureFS) Open(_ context.Context, path string) (io.ReadCloser, error
 	return io.NopCloser(strings.NewReader("x")), nil
 }
 func (f *dlCaptureFS) Stat(_ context.Context, _ string) (*vfs.Info, error) {
+	if f.statMissing {
+		return nil, vfs.ErrNotExist
+	}
 	return &vfs.Info{Path: "a.txt", Name: "a.txt", Size: 1}, nil
 }
 func (f *dlCaptureFS) List(_ context.Context, path string) ([]vfs.Info, error) {
