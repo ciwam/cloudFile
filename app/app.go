@@ -67,8 +67,9 @@ type App struct {
 	confirmDeleteLocal bool     // 本地删除确认框（配置 ConfirmDelete 开启时）
 	deleteLocalPaths   []vfs.Info
 	deleteCloudPaths   []vfs.Info
-	confirmQuit        bool // 传输中退出确认框（OnBeforeQuit 拦下后弹）
-	quitPendingCount   int  // 确认框显示的任务数
+	confirmQuit     bool // 传输中退出确认框（OnBeforeQuit 拦下后弹）
+	quitPendingCount int  // 确认框显示的任务数
+	quitConfirmed   bool // 用户已在确认框点过"仍要退出"：OnBeforeQuit 放行（与 confirmQuit 分开——对话框关闭时 confirmQuit 复位，而 Quit() 会再次触发 OnBeforeQuit，此时必须放行）
 
 	// 同名冲突三选对话框：pendingConflicts 是检测出的冲突清单（上传批次
 	// 在此暂停），选择后按策略入队；applyAll 记住"本次全部应用"的勾选
@@ -104,6 +105,7 @@ type App struct {
 	logLines     []string        // 应用日志环形缓冲（logf 写入，上限 logMaxLines）
 	logFull      bool            // 缓冲曾满（日志面板显示"已截断"）
 	transHistory []transfer.Task // 已完成/失败/取消的任务快照（最新在前）
+	transStore   *transfer.Store // 任务状态落盘（退出保存/启动恢复）
 
 	// MCP 服务端（扩展 → AI）
 	mcpSrv           *mcp.Server
@@ -187,6 +189,15 @@ func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName stri
 	a.wireTransferCallbacks()
 	a.wireMCP(cfg)
 	a.tq.SetConcurrency(cfg.UploadConcurrency, cfg.DownloadConcurrency)
+	// 任务状态落盘：恢复上次退出未完成的任务（中断状态，可重试），
+	// 退出时保存未完成任务与传输历史
+	a.transStore = transfer.NewStore(config.Dir())
+	if saved, history := a.transStore.LoadPersisted(); len(saved) > 0 {
+		a.tq.Restore(saved)
+		a.transHistory = append(a.transHistory, history...)
+		logf("[队列] 恢复 %d 个未完成任务、%d 条历史", len(saved), len(history))
+	}
+	defer a.saveTransState()
 	temp.Cleanup(cfg.TempFileDays) // 启动时清崩溃残留与过期临时文件
 	defer temp.CleanupAll()        // 退出清空
 	// 长驻会话期间每 6 小时清理一次超期临时文件（此前只在启动时跑一次，
@@ -224,10 +235,12 @@ func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName stri
 		a.startupCloudSync()
 	})
 	// 传输中退出确认：拦下第一次退出请求，弹确认框（confirmQuit），用户
-	// 确认"仍要退出"再调 Quit（第二次不再拦，见 confirmQuit 判断）。
+	// 确认"仍要退出"后置 quitConfirmed 再调 Quit——Quit 内部会再触发
+	// OnBeforeQuit，靠 quitConfirmed 放行（confirmQuit 此时已随对话框
+	// 关闭复位，不能用作放行标志，否则二次拦截退出失败）。
 	// SessionEnding（注销/关机）不能拦也不该拦。
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		if e.SessionEnding || a.confirmQuit {
+		if e.SessionEnding || a.quitConfirmed {
 			return
 		}
 		if n := a.tq.ActiveCount(); n > 0 {
@@ -239,13 +252,27 @@ func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName stri
 	return mygo.App.Run()
 }
 
+// saveTransState 退出时把未完成任务与传输历史落盘（Run 的 defer）。
+func (a *App) saveTransState() {
+	a.transStore.SavePersisted(a.tq.ActiveSnapshot(), a.transHistory)
+}
+
 // wireTransferCallbacks 任务终态回调：上传成功写穿云端缓存并刷新云端栏，
 // 下载成功刷新本地栏（不阻塞传输 goroutine）；终态任务记入传输记录。
 // SetFS/SetOnChange 在这里一次性接好——任务入队点不再重复设置。
 func (a *App) wireTransferCallbacks() {
 	a.tq.SetFS(a.fs)
-	a.tq.SetOnChange(func() { a.win.Invalidate() })
+	// win 可能为 nil：Restore（启动恢复中断任务）在窗口创建前调用 notify。
+	// 窗口就绪后第一帧自会画出来，此前的 Invalidate 无意义。
+	a.tq.SetOnChange(func() {
+		if a.win != nil {
+			a.win.Invalidate()
+		}
+	})
 	a.tq.SetOnTaskDone(func(tk transfer.Task) {
+		if a.win == nil {
+			return // 窗口未就绪，无 UI 可刷
+		}
 		a.win.Update(func() {
 			// 记入传输历史（最新在前，上限 200 条）
 			switch tk.State {

@@ -193,10 +193,12 @@ func (a *App) dialogs(c *ui.Context) {
 		ui.Text(c, "确定要退出吗？").Wrap().TextColor(t.Danger)
 		a.dialogActions(c, "仍要退出", func() {
 			a.confirmQuit = false
+			a.quitConfirmed = true // Quit() 再触发 OnBeforeQuit 时放行
 			logf("[退出] 用户确认带任务退出（%d 个进行中）", a.quitPendingCount)
 			mygo.App.Quit()
 		}, func() {
 			a.confirmQuit = false
+			a.quitConfirmed = false
 			logf("[退出] 用户取消退出（%d 个任务进行中）", a.quitPendingCount)
 		})
 	})

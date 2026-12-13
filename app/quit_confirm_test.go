@@ -55,4 +55,20 @@ func TestQuitConfirmDialog(t *testing.T) {
 	if a.confirmQuit {
 		t.Fatal("取消后确认框应关闭")
 	}
+
+	// 3. 再弹框点"仍要退出"——quitConfirmed 置位（OnBeforeQuit 靠它放行
+	// Quit() 的二次触发；此前用 confirmQuit 判断，对话框关闭先复位该字段，
+	// 二次触发再次拦截，应用闪一下退不出去）
+	a.confirmQuit = true
+	tt.Frame()
+	if err := tt.Click("仍要退出"); err != nil {
+		t.Fatalf("点仍要退出: %v", err)
+	}
+	tt.Frame()
+	if a.confirmQuit {
+		t.Fatal("确认退出后对话框应关闭")
+	}
+	if !a.quitConfirmed {
+		t.Fatal("确认退出后 quitConfirmed 应置位（否则 OnBeforeQuit 二次拦截，退出失败）")
+	}
 }

@@ -149,6 +149,8 @@ func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
 			ic, iconColor = icons.X, t.Danger
 		case tk.State == transfer.StateCanceled:
 			ic, iconColor = icons.Dash, t.TextMuted
+		case tk.State == transfer.StateInterrupted:
+			ic, iconColor = icons.Dash, t.Warning
 		}
 		ui.Icon(c, ic).Size(14, 14).TextColor(iconColor)
 		ui.Text(c, filepath.Base(tk.Remote)).Grow(1).SingleLine()
@@ -167,7 +169,7 @@ func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
 			} else {
 				ui.Progress(c, -1).Width(120).Height(4)
 			}
-		case transfer.StateFailed:
+		case transfer.StateFailed, transfer.StateInterrupted:
 			if tk.Err != "" {
 				ui.Text(c, tk.Err).FontSize(11).TextColor(t.Danger).Grow(2).SingleLine()
 			}
@@ -179,7 +181,7 @@ func (a *App) transferCard(c *ui.Context, tk transfer.Task) {
 				a.tq.Cancel(tk.ID)
 			}
 		}
-		if tk.State == transfer.StateFailed {
+		if tk.State == transfer.StateFailed || tk.State == transfer.StateInterrupted {
 			if ui.Button(c.Key(fmt.Sprintf("retry-%d", tk.ID)), "重试").Clicked() {
 				a.tq.Retry(tk.ID)
 			}
@@ -200,6 +202,8 @@ func (a *App) transState(tk transfer.Task, t *ui.Theme) (string, ui.Color) {
 		return "失败", t.Danger
 	case transfer.StateCanceled:
 		return "已取消", t.TextMuted
+	case transfer.StateInterrupted:
+		return "中断（上次退出）", t.Warning
 	case transfer.StatePending:
 		return "等待中", t.TextMuted
 	case transfer.StateVerifying:
@@ -247,6 +251,7 @@ func (a *App) historyPanel(c *ui.Context) {
 			ui.Spacer(c)
 			if ui.Button(c.Key("history-clear"), "清空记录").Clicked() {
 				a.transHistory = nil
+				a.saveTransState() // 落盘同步：不留着已清掉的历史
 			}
 			if ui.Button(c.Key("trans-close"), "×").Clicked() {
 				a.showTrans = false
@@ -308,8 +313,8 @@ func (a *App) historyCard(c *ui.Context, tk transfer.Task) {
 		}
 		ui.Text(c, dir).FontSize(11).TextColor(t.TextMuted).SingleLine()
 		ui.Textf(c, "%s %s", stateText, when.Format("15:04")).FontSize(11).TextColor(stateColor).SingleLine()
-		if tk.State == transfer.StateFailed {
-			// 历史记录里的任务快照带原 ID，直接可重试
+		if tk.State == transfer.StateFailed || tk.State == transfer.StateInterrupted {
+			// 历史记录里的任务快照带原 ID，直接可重试（中断任务来自落盘恢复）
 			if ui.Button(c.Key(fmt.Sprintf("history-retry-%d", tk.ID)), "重试").Clicked() {
 				a.tq.Retry(tk.ID)
 			}

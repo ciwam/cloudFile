@@ -35,6 +35,8 @@ const (
 	StateFailed    State = "failed"
 	StateCanceled  State = "canceled"
 	StateVerifying State = "verifying"
+	// StateInterrupted 上次退出时未完成的任务（落盘恢复），可重试
+	StateInterrupted State = "interrupted"
 )
 
 // Task 一个传输任务。
@@ -694,13 +696,14 @@ func (q *Queue) CancelBatch(batch int) {
 	}
 }
 
-// Retry 重新入队一个失败的任务（同参数，新 ID）。返回新任务；找不到
-// 原任务或其状态不是失败时返回 nil。
+// Retry 重新入队一个失败/中断的任务（同参数，新 ID）。中断任务的
+// DeleteAfter 不保留（批次语义跨会话不可靠，见 Restore）。返回新任务；
+// 找不到原任务或其状态不可重试时返回 nil。
 func (q *Queue) Retry(id int) *Task {
 	q.mu.Lock()
 	var src *Task
 	for _, t := range q.tasks {
-		if t.ID == id && t.State == StateFailed {
+		if t.ID == id && q.retryable(t) {
 			tt := *t
 			src = &tt
 			break
@@ -712,7 +715,8 @@ func (q *Queue) Retry(id int) *Task {
 	}
 	logf("[队列] 重试 #%d %s", id, src.Remote)
 	if src.Kind == "upload" {
-		return q.EnqueueUploadBatch(src.Local, src.Remote, src.Size, vfs.ConflictRename, src.DeleteAfter, src.Batch)
+		deleteAfter := src.DeleteAfter && src.State == StateFailed
+		return q.EnqueueUploadBatch(src.Local, src.Remote, src.Size, vfs.ConflictRename, deleteAfter, src.Batch)
 	}
 	return q.EnqueueDownload(src.Remote, src.Local, src.Size)
 }
@@ -740,7 +744,7 @@ func (q *Queue) ClearFinished() {
 	var keep []*Task
 	for _, t := range q.tasks {
 		switch t.State {
-		case StateDone, StateCanceled, StateFailed:
+		case StateDone, StateCanceled, StateFailed, StateInterrupted:
 		default:
 			keep = append(keep, t)
 		}
@@ -748,6 +752,51 @@ func (q *Queue) ClearFinished() {
 	q.tasks = keep
 	q.mu.Unlock()
 	q.notify()
+}
+
+// ActiveSnapshot 返回未到终态的任务快照（退出落盘用）。
+func (q *Queue) ActiveSnapshot() []Task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []Task
+	for _, t := range q.tasks {
+		switch t.State {
+		case StateDone, StateCanceled, StateFailed, StateInterrupted:
+		default:
+			out = append(out, *t)
+		}
+	}
+	return out
+}
+
+// Restore 把上次退出未完成的任务以"中断"状态放回队列（不自动执行，
+// 用户在传输面板逐个重试）。ID 继续递增不冲突；中断任务不参与批次回调
+// ——批次语义（全成才删本地）跨会话不可靠，恢复任务的 DeleteAfter 失效。
+func (q *Queue) Restore(saved []Task) {
+	q.mu.Lock()
+	for _, st := range saved {
+		if st.Kind != "upload" && st.Kind != "download" {
+			continue
+		}
+		if st.State == StateDone || st.State == StateCanceled {
+			continue
+		}
+		q.nextID++
+		t := &Task{
+			ID: q.nextID, Kind: st.Kind, Remote: st.Remote, Local: st.Local,
+			Size: st.Size, State: StateInterrupted, Err: "上次退出时中断",
+			Batch: 0, StartedAt: st.StartedAt,
+		}
+		q.tasks = append(q.tasks, t)
+		logf("[队列] 恢复中断任务 #%d %s %s", t.ID, t.Kind, t.Remote)
+	}
+	q.mu.Unlock()
+	q.notify()
+}
+
+// Retry 扩展：中断状态也可重试。
+func (q *Queue) retryable(t *Task) bool {
+	return t.State == StateFailed || t.State == StateInterrupted
 }
 
 // trashLocal 删除本地文件进废纸篓（macOS）；失败时退回直接删除由调用方决定，这里只尝试废纸篓。
