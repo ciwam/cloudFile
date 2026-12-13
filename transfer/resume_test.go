@@ -58,7 +58,7 @@ func (f *resumeFS) Walk(_ context.Context, _ string, _ func(vfs.Info) error) err
 func (f *resumeFS) Put(_ context.Context, _ string, _ io.Reader, _ int64, _ vfs.Conflict) (*vfs.Info, error) {
 	return nil, vfs.ErrExist
 }
-func (f *resumeFS) MkdirAll(_ context.Context, _ string) error { return nil }
+func (f *resumeFS) MkdirAll(_ context.Context, _ string) error  { return nil }
 func (f *resumeFS) Rename(_ context.Context, _, _ string) error { return nil }
 func (f *resumeFS) Delete(_ context.Context, _ string) error    { return nil }
 
@@ -226,5 +226,43 @@ func TestDownloadResumeNoPart(t *testing.T) {
 	}
 	if len(fs.ranges) != 0 {
 		t.Fatalf("无 part 不应走 Range: %v", fs.ranges)
+	}
+}
+
+// TestDownloadResumeNoSecondPass 续传完成判定回归：downloadOnce 续传
+// 返回的是本次新写字节数（小于 Size），runDownload 不得把它当"不完整"
+// 再全量下一遍（曾导致续传完成后又从头重下 + 落成 (1) 副本）。
+func TestDownloadResumeNoSecondPass(t *testing.T) {
+	content := make([]byte, 100)
+	for i := range content {
+		content[i] = byte(i)
+	}
+	dir := t.TempDir()
+	local := filepath.Join(dir, "f.bin")
+	if err := os.WriteFile(local+".part", content[:40], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs := &resumeFS{
+		cloud:   map[string][]byte{"f.bin": content},
+		etags:   map[string]string{"f.bin": "etag-1"},
+		rangeOK: true,
+	}
+	q := NewQueue()
+	q.SetFS(fs)
+	q.SetConcurrency(1, 1)
+
+	tk := q.EnqueueDownloadETag("f.bin", local, 100, "etag-1")
+	done := waitTaskDone(t, q, tk.ID)
+	if done.State != StateDone {
+		t.Fatalf("续传应成功, got %v err=%s", done.State, done.Err)
+	}
+	// 整个任务只应 Range 续传一次；若误判不完整会再 OpenRange（从 0
+	// 或重新 Stat 后从头），ranges 里会出现第二个记录
+	if len(fs.ranges) != 1 || fs.ranges[0] != 40 {
+		t.Fatalf("应恰好一次续传从 40, got %v", fs.ranges)
+	}
+	// 不应出现 (1) 副本
+	if _, err := os.Stat(local[:len(local)-4] + "(1).bin"); !os.IsNotExist(err) {
+		t.Fatal("不应产生改名副本")
 	}
 }

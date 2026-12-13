@@ -504,7 +504,8 @@ func (q *Queue) runDownload(t *Task) {
 		t2.Cancel = cancel
 		t2.StartedAt = time.Now()
 	})
-	// 123 盘 CDN 实测：连接可能提前 EOF（截断），下载后校验大小，不符重试
+	// 123 盘 CDN 实测：连接可能提前 EOF（截断）。downloadOnce 写满才
+	// 落盘改名，err==nil 即已完整；err 非 nil 时重试（续传从断点继续）
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
@@ -512,23 +513,24 @@ func (q *Queue) runDownload(t *Task) {
 			q.taskDone(t)
 			return
 		}
-		n, err := q.downloadOnce(ctx, t)
-		if err == nil && n == t.Size {
+		err := ctx.Err()
+		if err == nil {
+			_, err = q.downloadOnce(ctx, t)
+		}
+		if err == nil {
 			break
 		}
-		if err != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			q.setTask(t.ID, func(t2 *Task) { t2.State = StateCanceled })
 			q.taskDone(t)
 			return
 		}
 		if attempt == maxAttempts {
-			if err == nil {
-				err = fmt.Errorf("下载不完整: 得到 %d / %d 字节（CDN 截断）", n, t.Size)
-			}
 			q.fail(t.ID, err)
 			q.taskDone(t)
 			return
 		}
+		logf("[队列] #%d 第 %d 次下载未完成（%v），重试", t.ID, attempt, err)
 		time.Sleep(time.Duration(attempt) * time.Second)
 	}
 	q.setTask(t.ID, func(t2 *Task) { t2.State = StateDone; t2.Done = t2.Size })
