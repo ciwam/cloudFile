@@ -602,7 +602,23 @@ func (a *App) setupCloudDragOut(c *ui.Context, cell ui.Element, e vfs.Info) {
 			logf("[拖出] 下载不完整 %s: n=%d err=%v/%v", e.Path, n, cpErr, closeErr)
 			return transfer.Data{}
 		}
-		fd, ferr := transfer.FileData(tmp)
+		// 改名成真实文件名：Prepare 生成的是 open-<纳秒>.bin，Finder 复制
+		// 用的是提供的路径名，不改名落盘的文件就叫 open-xxx.bin。同名冲突
+		// 用 (1) 后缀（与下载落盘的 uniqueLocalPath 语义一致）。
+		named := filepath.Join(filepath.Dir(tmp), vfs.SafeName(e.Name)+filepath.Ext(e.Name))
+		for i := 1; ; i++ {
+			if _, err := os.Stat(named); os.IsNotExist(err) {
+				break
+			}
+			ext := filepath.Ext(e.Name)
+			base := strings.TrimSuffix(vfs.SafeName(e.Name), ext)
+			named = filepath.Join(filepath.Dir(tmp), fmt.Sprintf("%s(%d)%s", base, i, ext))
+		}
+		if err := os.Rename(tmp, named); err != nil {
+			logf("[拖出] 改名失败 %s: %v", tmp, err)
+			return transfer.Data{}
+		}
+		fd, ferr := transfer.FileData(named)
 		if ferr != nil {
 			logf("[拖出] 构建拖拽数据失败: %v", ferr)
 			return transfer.Data{}
