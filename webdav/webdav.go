@@ -424,10 +424,10 @@ func (f *FS) List(ctx context.Context, path string) ([]vfs.Info, error) {
 }
 
 // walkFallbackErr 判断 infinity PROPFIND 失败后是否值得回退逐层遍历：
-// 400/403/501 表示服务器不支持 Depth: infinity（或无权限递归）；响应头
-// 超时/429/5xx/网络错误时回退——大树（TB 级）全树扫描服务端出不了响应
-// 头，长超时也未必够，逐层短请求慢但稳。逐层放大请求数可能加剧限流，
-// 但索引是用户显式触发的低频操作，可接受。
+// 400/403/501 表示服务器不支持 Depth: infinity（或无权限递归）；502/503/504
+// 是网关超时——大树全树扫描服务端自己扛不住（客户端等多久都没用）；
+// 响应头超时同理。逐层短请求慢但稳。逐层放大请求数可能加剧限流，但
+// 索引是用户显式触发的低频操作，可接受。
 func walkFallbackErr(err error) bool {
 	var se *statusError
 	if errors.As(err, &se) {
@@ -436,6 +436,13 @@ func walkFallbackErr(err error) bool {
 		}
 		return se.code == http.StatusBadRequest || se.code == http.StatusForbidden ||
 			se.code == http.StatusNotImplemented
+	}
+	var he *httpError
+	if errors.As(err, &he) {
+		// 网关超时/不可用（502/503/504）：服务端扛不住全树扫描，等多久
+		// 都没用，回退逐层
+		return he.code == http.StatusBadGateway || he.code == http.StatusServiceUnavailable ||
+			he.code == http.StatusGatewayTimeout
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) {

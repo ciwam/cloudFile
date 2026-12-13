@@ -190,6 +190,34 @@ func TestWalkTruncatedBodyFallsBack(t *testing.T) {
 	}
 }
 
+// TestWalkGatewayTimeoutFallsBack：infinity PROPFIND 被网关 504 拒（TB 级
+// 文件树服务端全树扫描超时，客户端等多久都没用）时回退逐层遍历。
+func TestWalkGatewayTimeoutFallsBack(t *testing.T) {
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Depth") == "infinity" {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		if r.Method == "PROPFIND" { // Depth:1 逐层
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(207)
+			io.WriteString(w, propfindResp)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	var seen []string
+	err := fs.Walk(context.Background(), "dir", func(i vfs.Info) error {
+		seen = append(seen, i.Path)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("504 应回退逐层成功, got %v", err)
+	}
+	if len(seen) != 1 || !strings.HasSuffix(seen[0], "a.txt") {
+		t.Fatalf("回退后应遍历到 a.txt, got %v", seen)
+	}
+}
 // TestPutOverwriteEtagMismatchSurfaces：覆盖后云端 ETag 未变化（服务器
 // 忽略条件写且覆盖未真正生效的模拟）时，Put 报错不静默返回成功。
 func TestPutOverwriteEtagMismatchSurfaces(t *testing.T) {
