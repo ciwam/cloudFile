@@ -568,6 +568,8 @@ func (a *App) setupDrop(c *ui.Context, p *pane, col ui.Element) {
 
 // cloudDragLimit 单个云端文件拖出到 Finder 的大小上限（手势开始时同步
 // 下载进临时文件，大文件会卡住拖拽；更大文件走右键下载）。
+// 文件夹不支持拖出（要同步递归下载整棵树）：用户 2026-12-13 决定先不做，
+// 文件夹导出走右键下载。
 const cloudDragLimit = 20 << 20
 
 // setupCloudDragOut 云端文件行拖出到 Finder：DragDataFrom 的回调在拖拽
