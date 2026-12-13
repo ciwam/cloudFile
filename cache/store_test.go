@@ -253,3 +253,72 @@ func TestRenameCascadesChinese(t *testing.T) {
 		}
 	}
 }
+
+// TestSchemaMetaSingleRow schema_meta 必须单行主键：此前无主键、每次启动
+// INSERT 一行无限膨胀，多行还会让版本查询 Scan 报错。
+func TestSchemaMetaSingleRow(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "test.db")
+	s1, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1.Close()
+	// 再开两次：行数不得增长
+	for i := 0; i < 2; i++ {
+		s2, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.Close()
+	}
+	s3, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s3.Close()
+	var n int
+	if err := s3.db.QueryRow(`SELECT COUNT(*) FROM schema_meta`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("schema_meta 应单行, got %d", n)
+	}
+}
+
+// TestSchemaMetaLegacyMigrate 存量库（旧表无主键、多行）打开时压缩为
+// 单行主键表且版本值保留。
+func TestSchemaMetaLegacyMigrate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "test.db")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 手工改造成旧形态：无主键表 + 多行
+	if _, err := s.db.Exec(`DROP TABLE schema_meta;
+		CREATE TABLE schema_meta (version INTEGER NOT NULL);
+		INSERT INTO schema_meta (version) VALUES (1);
+		INSERT INTO schema_meta (version) VALUES (1);
+		INSERT INTO schema_meta (version) VALUES (1);`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	s2, err := Open(dir) // 打开即迁移
+	if err != nil {
+		t.Fatalf("打开存量库应成功: %v", err)
+	}
+	defer s2.Close()
+	var n, v int
+	if err := s2.db.QueryRow(`SELECT COUNT(*) FROM schema_meta`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("迁移后应单行, got %d", n)
+	}
+	if err := s2.db.QueryRow(`SELECT version FROM schema_meta`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	if v != schemaVersion {
+		t.Fatalf("版本应保留, got %d", v)
+	}
+}

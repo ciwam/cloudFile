@@ -45,8 +45,39 @@ func (s *Store) init() error {
 	if _, err := s.db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`); err != nil {
 		return err
 	}
+	// 存量库的 schema_meta 无主键（每次启动 INSERT 一行，无限膨胀）：
+	// 重建为单行主键表，保留任意一行的版本值。建表前的兼容迁移。
+	var cols []string
+	rows, err := s.db.Query(`PRAGMA table_info(schema_meta)`)
+	if err == nil {
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notNull, pk int
+			var dflt interface{}
+			if rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk) == nil {
+				cols = append(cols, name)
+			}
+		}
+		rows.Close()
+	}
+	hasID := false
+	for _, c := range cols {
+		if c == "id" {
+			hasID = true
+		}
+	}
+	if len(cols) > 0 && !hasID {
+		// 旧表：压缩到一行并重建为主键表
+		if _, err := s.db.Exec(`CREATE TABLE schema_meta_new (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
+			INSERT INTO schema_meta_new (id, version) SELECT 1, version FROM schema_meta LIMIT 1;
+			DROP TABLE schema_meta;
+			ALTER TABLE schema_meta_new RENAME TO schema_meta;`); err != nil {
+			return err
+		}
+	}
 	var v int
-	err := s.db.QueryRow(`SELECT version FROM schema_meta`).Scan(&v)
+	err = s.db.QueryRow(`SELECT version FROM schema_meta LIMIT 1`).Scan(&v)
 	switch {
 	case err == nil && v == schemaVersion:
 		// 版本匹配仍补一遍建表（防历史半迁移状态：版本行在、表缺失）
@@ -72,12 +103,15 @@ func (s *Store) init() error {
 	if _, err := s.db.Exec(createTables); err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`INSERT INTO schema_meta (version) VALUES (?)`, schemaVersion)
+	// 版本行 upsert（主键 id=1）：此前无主键、每次启动 INSERT 一行，
+	// 版本行随启动次数无限增长且多行让 Scan 报错
+	_, err = s.db.Exec(`INSERT INTO schema_meta (id, version) VALUES (1, ?)
+		ON CONFLICT(id) DO UPDATE SET version = excluded.version`, schemaVersion)
 	return err
 }
 
 const createTables = `
-CREATE TABLE IF NOT EXISTS schema_meta (version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS schema_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS entries (
 	parent TEXT NOT NULL,        -- 父目录 vpath，根子项的 parent 为 ''
 	name TEXT NOT NULL,
