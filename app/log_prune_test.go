@@ -34,15 +34,19 @@ func TestPruneLogFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	present := map[string]bool{}
 	for _, e := range entries {
+		present[e.Name()] = true
 		if files[e.Name()] {
 			t.Errorf("%s 应已被清理", e.Name())
 		}
-		if !files[e.Name()] {
-			delete(files, e.Name()) // 该保留的出现了，勾掉
-		}
 	}
-	for name := range files {
-		t.Errorf("%s 应已被清理但仍存在", name)
+	for name, wantDeleted := range files {
+		if wantDeleted && present[name] {
+			t.Errorf("%s 应已被清理但仍存在", name)
+		}
+		if !wantDeleted && !present[name] {
+			t.Errorf("%s 应保留但不见了", name)
+		}
 	}
 }
