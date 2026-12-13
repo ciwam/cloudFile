@@ -92,19 +92,31 @@ func (a *App) dialogs(c *ui.Context) {
 			a.pendingUploadPaths = nil
 		})
 	})
-	// 下载（文件或整个文件夹回本地；删云端副本请手动操作）
+	// 下载（文件或整个文件夹回本地；可选下载后删云端副本——腾空间）
 	ui.Modal(c, &a.confirmMigrate, func() {
+		t := c.Theme()
 		a.dialogTitle(c, "下载到本地")
 		if len(a.migratePaths) == 1 {
 			ui.Textf(c, "将把 %s 下载到所选位置。", a.migratePaths[0]).Wrap()
 		} else {
 			ui.Textf(c, "将把 %d 项下载到所选位置。", len(a.migratePaths)).Wrap()
 		}
-		ui.Text(c, "文件夹会递归下载整个目录树，下载并校验完成后可在云端栏手动删除副本。").Wrap().TextColor(c.Theme().TextMuted)
-		a.dialogActions(c, "下载", func() {
-			a.confirmMigrate = false
-			a.startMigrate(false)
-		}, func() { a.confirmMigrate = false })
+		ui.Text(c, "文件夹会递归下载整个目录树。").Wrap().TextColor(t.TextMuted)
+		ui.Text(c, "「下载并删云端副本」只在全部下载校验成功后删除，云端删除不可恢复。").Wrap().TextColor(t.Danger)
+		ui.Row(c).Gap(8).Justify(ui.End).Padding(10, 0, 0, 0).Children(func() {
+			if ui.Button(c, "取消").Clicked() {
+				a.confirmMigrate = false
+			}
+			if ui.Button(c, "下载并删云端副本").Clicked() {
+				a.confirmMigrate = false
+				logf("[下载] 用户选择下载后删云端（%d 项）", len(a.migratePaths))
+				a.startMigrate(true)
+			}
+			if ui.PrimaryButton(c, "下载").Clicked() {
+				a.confirmMigrate = false
+				a.startMigrate(false)
+			}
+		})
 	})
 	// 云端删除确认：WebDAV 删除即永久丢失，无最近删除兜底
 	ui.Modal(c, &a.confirmDeleteCloud, func() {
