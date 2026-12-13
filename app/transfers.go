@@ -406,6 +406,16 @@ func (a *App) startMigrate(delRemote bool) {
 			return
 		}
 		logf("[下载] 开始 %d 项 → %s 删云端=%v", len(remotes), dests[0], delRemote)
+		// 删云端场景：先记下待删路径的云端 ETag 快照。下载期间条目被其他
+		// 端修改的话，本地副本就是旧内容——删除前逐项比对 ETag，变了不删
+		etagBefore := map[string]string{}
+		if delRemote {
+			for _, remote := range remotes {
+				if st, err := a.fs.Stat(context.Background(), remote); err == nil && st != nil {
+					etagBefore[remote] = st.ETag
+				}
+			}
+		}
 		// 遍历是网络操作（fs.List），不放 win.Update 里同步跑；
 		// 入队经 win.Update 投递，回迁删除在全部入队后启动
 		idsCh := make(chan []int, 1)
@@ -441,6 +451,31 @@ func (a *App) startMigrate(delRemote bool) {
 						logf("[回迁] %d 个下载未成功，云端副本保留（不删除）", len(failed))
 						win.Update(func() {
 							a.cloud.loadErr = fmt.Sprintf("有 %d 个文件下载未成功，云端副本已保留", len(failed))
+						})
+						return
+					}
+					// 内容校验加强：逐项核对 (1) 本地文件存在且大小与任务
+					// 声明一致（队列已校验字节数，这里对落地文件再确认）
+					// (2) 云端 ETag 与下载前快照一致——下载期间被其他端
+					// 修改说明本地是旧内容，绝不删除云端新内容
+					var unsafe []string
+					for _, tk := range states {
+						fi, err := os.Stat(tk.Local)
+						if err != nil || fi.Size() != tk.Size {
+							unsafe = append(unsafe, tk.Remote+"（本地文件缺失或大小不符）")
+							continue
+						}
+						if before, ok := etagBefore[tk.Remote]; ok && before != "" {
+							st, serr := a.fs.Stat(context.Background(), tk.Remote)
+							if serr != nil || st.ETag != before {
+								unsafe = append(unsafe, tk.Remote+"（云端在下载期间被修改）")
+							}
+						}
+					}
+					if len(unsafe) > 0 {
+						logf("[回迁] 内容校验未通过 %d 项，云端副本保留: %v", len(unsafe), unsafe)
+						win.Update(func() {
+							a.cloud.loadErr = fmt.Sprintf("有 %d 个文件校验未通过，云端副本已保留", len(unsafe))
 						})
 						return
 					}
