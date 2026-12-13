@@ -39,6 +39,25 @@ func Prepare(size int64) (string, error) {
 	return p, nil
 }
 
+// EnsureFree 检查 dir 所在卷的剩余空间是否够写 size 字节（含 10% 余量）。
+// 查不到剩余空间（卷类型不支持）时放行——预检失败不拦正常传输。
+func EnsureFree(dir string, size int64) error {
+	if size <= 0 {
+		return nil
+	}
+	if _, err := os.Stat(dir); err != nil {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	free, err := freeBytes(dir)
+	if err != nil {
+		return nil
+	}
+	if free < size+size/10 {
+		return fmt.Errorf("磁盘剩余空间不足: 需要 %d MB, 仅剩 %d MB", size>>20, free>>20)
+	}
+	return nil
+}
+
 func tempNameHint() string { return ".bin" }
 
 // Cleanup 清理临时目录：删除超过 days 天的文件。

@@ -31,6 +31,21 @@ func (a *App) uploadLocalPaths(paths []string) {
 func (a *App) downloadToPane(remotePaths []string) {
 	destBase := localPath(a.local.cwd)
 	logf("[拖放] 下载 %d 项 → %s", len(remotePaths), destBase)
+	// 磁盘空间预检：目标卷剩余空间必须容得下全部选中项（10% 余量）
+	var total int64
+	for _, remote := range remotePaths {
+		for i := range a.cloud.entries {
+			if a.cloud.entries[i].Path == remote {
+				total += a.cloud.entries[i].Size
+				break
+			}
+		}
+	}
+	if err := temp.EnsureFree(destBase, total); err != nil {
+		logf("[下载] 空间预检失败 %s: %v（共 %d 项）", destBase, err, len(remotePaths))
+		a.win.Update(func() { a.local.loadErr = "无法下载: " + err.Error() })
+		return
+	}
 	for _, remote := range remotePaths {
 		var info *vfs.Info
 		for i := range a.cloud.entries {
@@ -330,6 +345,18 @@ func (a *App) downloadTree(remote, destDir string) []int {
 	items, err := a.fs.List(context.Background(), remote)
 	if err != nil {
 		logf("[下载树] %s 列目录失败: %v", remote, err)
+		return nil
+	}
+	// 空间预检：按已列出的单层内容合计（递归子目录各自再查，目录越大越准）
+	var total int64
+	for _, it := range items {
+		if !it.IsDir {
+			total += it.Size
+		}
+	}
+	if err := temp.EnsureFree(destDir, total); err != nil {
+		logf("[下载树] %s 空间预检失败: %v", destDir, err)
+		a.win.Update(func() { a.local.loadErr = "无法下载: " + err.Error() })
 		return nil
 	}
 	_ = os.MkdirAll(destDir, 0o755)
