@@ -1,0 +1,84 @@
+// 本地栏重命名/新建文件夹的 headless 验证：对话框输入后应执行本地
+// os.Rename/os.MkdirAll，且不影响云端路径的既有行为。
+package app
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/wangs/cloudFile/cache"
+	"github.com/wangs/cloudFile/transfer"
+	"github.com/wangs/cloudFile/vfs"
+)
+
+func TestLocalRenameDialog(t *testing.T) {
+	root := t.TempDir()
+	// 本地栏 vpath 去掉前导 "/"：/var/... → var/...
+	cwd := strings.TrimPrefix(root, "/")
+	src := filepath.Join(root, "old.txt")
+	if err := os.WriteFile(src, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := cache.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{fs: &deleteCaptureFS{}, store: store, tq: transfer.NewQueue(), panelHeight: 190}
+	a.local = &pane{side: "local", cwd: cwd, entries: []vfs.Info{{Path: cwd + "/old.txt", Name: "old.txt"}}, selPath: cwd + "/old.txt", selected: 0}
+	a.cloud = &pane{side: "cloud", cwd: "."}
+	// 模拟右键菜单点"重命名…"后的状态
+	a.renameMode, a.renameSide, a.renameName = true, "local", "old.txt"
+
+	tt := ui.NewTester(a.view, 1280, 720)
+	// 输入框预填原名（菜单点击时的行为）；模拟用户改名为 new.txt 后点确认
+	a.renameName = "new.txt"
+	tt.Frame()
+	if err := tt.Click("重命名"); err != nil {
+		t.Fatalf("点重命名: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filepath.Join(root, "new.txt")); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+		tt.Frame()
+	}
+	if _, err := os.Stat(src); err == nil {
+		t.Fatal("old.txt 仍在，重命名未执行")
+	}
+	if _, err := os.Stat(filepath.Join(root, "new.txt")); err != nil {
+		t.Fatalf("new.txt 不存在: %v", err)
+	}
+}
+
+func TestLocalNewDirDialog(t *testing.T) {
+	root := t.TempDir()
+	cwd := strings.TrimPrefix(root, "/")
+	store, err := cache.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{fs: &deleteCaptureFS{}, store: store, tq: transfer.NewQueue(), panelHeight: 190}
+	a.local = &pane{side: "local", cwd: cwd}
+	a.cloud = &pane{side: "cloud", cwd: "."}
+	a.newDir, a.newDirSide, a.newDirName = true, "local", "新目录"
+
+	tt := ui.NewTester(a.view, 1280, 720)
+	if err := tt.Click("创建"); err != nil {
+		t.Fatalf("点创建: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fi, err := os.Stat(filepath.Join(root, "新目录")); err == nil && fi.IsDir() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+		tt.Frame()
+	}
+	t.Fatal("新目录未创建")
+}

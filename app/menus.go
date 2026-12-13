@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -90,6 +91,9 @@ func (a *App) rowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 		}
 		c.WriteClipboard(strings.Join(ns, "\n"))
 	}).Icon(icons.MenuEdit)
+	if len(es) == 1 {
+		item("重命名…", func() { a.renameMode, a.renameSide, a.renameName = true, "local", es[0].Name }).Icon(icons.MenuEdit)
+	}
 	item("移到废纸篓", func() {
 		for _, e := range es {
 			a.trashLocalEntry(e)
@@ -132,7 +136,7 @@ func (a *App) cloudRowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 	}).Icon(icons.MenuEdit)
 	m.Separator()
 	if len(es) == 1 {
-		item("重命名…", func() { a.renameMode, a.renameName = true, es[0].Name }).Icon(icons.MenuEdit)
+		item("重命名…", func() { a.renameMode, a.renameSide, a.renameName = true, "cloud", es[0].Name }).Icon(icons.MenuEdit)
 	}
 	item("删除", func() {
 		// WebDAV 删除即永久丢失（无最近删除兜底），必须确认
@@ -187,11 +191,12 @@ func (a *App) blankMenuItems(m *ui.Menu, p *pane) {
 		}
 	}
 	if p.side == "local" {
+		item("新建文件夹", func() { a.win.Update(func() { a.newDir, a.newDirSide, a.newDirName = true, "local", "" }) })
 		item("上传文件到云端", func() { a.pickAndUpload(false, false) })
 		item("上传文件夹到云端", func() { a.pickAndUpload(true, false) })
 		item("上传并删本地…", func() { a.pickAndUpload(false, true) })
 	} else {
-		item("新建文件夹", func() { a.win.Update(func() { a.newDir, a.newDirName = true, "" }) })
+		item("新建文件夹", func() { a.win.Update(func() { a.newDir, a.newDirSide, a.newDirName = true, "cloud", "" }) })
 		item("上传文件到当前目录", func() { a.pickAndUpload(false, false) })
 	}
 	m.Separator()
@@ -230,35 +235,69 @@ func (a *App) deleteCloudEntry(e vfs.Info) {
 	}()
 }
 
-// applyRename 应用云端重命名：vfs.Rename + 缓存级联 + 刷新。
+// applyRename 应用重命名（renameSide 决定目标栏：云端 vfs.Rename +
+// 缓存级联；本地 os.Rename），完成后刷新对应栏。
 func (a *App) applyRename() {
 	a.renameMode = false
 	name := strings.TrimSpace(a.renameName)
-	if name == "" || a.cloud.selPath == "" || name == filepath.Base(a.cloud.selPath) {
+	if name == "" || name == filepath.Base(a.renamePath()) {
 		return
 	}
-	old := a.cloud.selPath
-	dir := old
-	if i := strings.LastIndex(old, "/"); i >= 0 {
-		dir = old[:i]
-	} else {
-		dir = "."
-	}
-	var target string
-	if dir == "." {
-		target = name
-	} else {
-		target = dir + "/" + name
-	}
-	go func() {
-		if err := a.fs.Rename(context.Background(), old, target); err != nil {
-			logf("重命名失败 %s → %s: %v", old, target, err)
+	switch a.renameSide {
+	case "local":
+		old := a.local.selPath
+		if old == "" {
 			return
 		}
-		logf("[重命名] %s → %s", old, target)
-		_ = a.store.Rename(context.Background(), old, target)
-		a.win.Update(func() { a.refreshPane(a.cloud) })
-	}()
+		dir := filepath.Dir(old)
+		target := name
+		if dir != "." {
+			target = dir + "/" + name
+		}
+		go func() {
+			if err := os.Rename(localPath(old), localPath(target)); err != nil {
+				logf("[重命名] 本地 %s → %s 失败: %v", old, target, err)
+				a.win.Update(func() { a.local.loadErr = "重命名失败: " + err.Error() })
+				return
+			}
+			logf("[重命名] 本地 %s → %s", old, target)
+			a.win.Update(func() { a.refreshPane(a.local) })
+		}()
+	default:
+		old := a.cloud.selPath
+		if old == "" {
+			return
+		}
+		dir := old
+		if i := strings.LastIndex(old, "/"); i >= 0 {
+			dir = old[:i]
+		} else {
+			dir = "."
+		}
+		var target string
+		if dir == "." {
+			target = name
+		} else {
+			target = dir + "/" + name
+		}
+		go func() {
+			if err := a.fs.Rename(context.Background(), old, target); err != nil {
+				logf("重命名失败 %s → %s: %v", old, target, err)
+				return
+			}
+			logf("[重命名] %s → %s", old, target)
+			_ = a.store.Rename(context.Background(), old, target)
+			a.win.Update(func() { a.refreshPane(a.cloud) })
+		}()
+	}
+}
+
+// renamePath 当前重命名对话框对应的原路径（预填输入框用）。
+func (a *App) renamePath() string {
+	if a.renameSide == "local" {
+		return a.local.selPath
+	}
+	return a.cloud.selPath
 }
 
 // infoRow 详细信息对话框里的键值行。

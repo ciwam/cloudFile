@@ -37,9 +37,11 @@ type App struct {
 	cloud *pane // 右栏：云端存储
 
 	// 对话框状态
-	newDir     bool   // 新建文件夹（云端栏）
+	newDir     bool   // 新建文件夹
+	newDirSide string // 新建文件夹目标栏（"local"/"cloud"）
 	newDirName string // 新建文件夹名称输入草稿
-	renameMode bool   // 云端重命名
+	renameMode bool   // 重命名
+	renameSide string // 重命名目标栏（"local"/"cloud"）
 	renameName string
 
 	showInfo  bool // 文件详细信息对话框

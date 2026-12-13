@@ -112,11 +112,30 @@ func (a *App) openLocalFile(vpath string) {
 	a.openLocalPath(localPath(vpath))
 }
 
-// createDir 云端栏新建文件夹。
+// createDir 新建文件夹（newDirSide 指定目标栏：本地 os.MkdirAll，云端
+// MkdirAll 并写穿缓存）。
 func (a *App) createDir() {
 	name := strings.TrimSpace(a.newDirName)
+	side := a.newDirSide
 	a.newDir = false
 	if name == "" {
+		return
+	}
+	if side == "local" {
+		dir := a.local.cwd
+		target := filepath.Join(localPath(dir), name)
+		go func() {
+			err := os.MkdirAll(target, 0o755)
+			a.win.Update(func() {
+				if err == nil {
+					logf("[新建文件夹] 本地 %s", target)
+					a.refreshPane(a.local)
+				} else {
+					logf("[新建文件夹] 本地 %s 失败: %v", target, err)
+					a.local.loadErr = "创建失败: " + err.Error()
+				}
+			})
+		}()
 		return
 	}
 	dir := a.cloud.cwd

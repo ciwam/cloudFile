@@ -34,9 +34,9 @@ func (a *App) dialogs(c *ui.Context) {
 		}
 		a.dialogActions(c, "创建", a.createDir, func() { a.newDir = false })
 	})
-	// 云端重命名
+	// 重命名（本地/云端共用；标题避开按钮文字，headless 测试按文本点击才不歧义）
 	ui.Modal(c, &a.renameMode, func() {
-		a.dialogTitle(c, "重命名")
+		a.dialogTitle(c, "重命名项目")
 		if ui.TextInput(c, &a.renameName).Width(360).Placeholder("新名称").AutoFocus().Submitted() {
 			a.applyRename()
 		}
