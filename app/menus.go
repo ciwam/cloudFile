@@ -253,6 +253,7 @@ func (a *App) deleteCloudEntry(e vfs.Info) {
 	a.Safego("deleteCloudEntry", func() {
 		if err := a.fs.Delete(context.Background(), e.Path); err != nil {
 			logf("删除失败 %s: %v", e.Path, err)
+			a.win.Update(func() { a.cloud.loadErr = "删除失败: " + err.Error() })
 			return
 		}
 		logf("[删除云端] %s 目录=%v", e.Path, e.IsDir)
@@ -310,6 +311,7 @@ func (a *App) applyRename() {
 		a.Safego("renameCloud", func() {
 			if err := a.fs.Rename(context.Background(), old, target); err != nil {
 				logf("重命名失败 %s → %s: %v", old, target, err)
+				a.win.Update(func() { a.cloud.loadErr = "重命名失败: " + err.Error() })
 				return
 			}
 			logf("[重命名] %s → %s", old, target)
