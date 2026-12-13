@@ -1,0 +1,214 @@
+// cache 包核心逻辑的单元测试：树结构/级联重命名/墓碑/SyncAll 差量同步
+// （含 json_each 删除分支）/List 根约定。此前全靠 m2test 真机验收。
+package cache
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/wangs/cloudFile/vfs"
+)
+
+func openT2(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func seed(t *testing.T, s *Store) {
+	t.Helper()
+	ctx := context.Background()
+	entries := []vfs.Info{
+		{Path: "docs", Name: "docs", IsDir: true},
+		{Path: "docs/a.txt", Name: "a.txt", Size: 1},
+		{Path: "docs/b.txt", Name: "b.txt", Size: 2},
+		{Path: "pics", Name: "pics", IsDir: true},
+		{Path: "top.txt", Name: "top.txt", Size: 3},
+	}
+	for _, e := range entries {
+		if err := s.Put(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestListTree(t *testing.T) {
+	s := openT2(t)
+	seed(t, s)
+	ctx := context.Background()
+
+	// 根目录：3 项（docs/pics/top.txt），ok 表示缓存命中
+	items, ok, err := s.List(ctx, ".")
+	if err != nil || !ok {
+		t.Fatalf("List 根: ok=%v err=%v", ok, err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("根应 3 项, got %d: %v", len(items), names(items))
+	}
+	// 目录在前
+	if !items[0].IsDir || !items[1].IsDir {
+		t.Fatalf("目录应排前面: %v", names(items))
+	}
+	// 子目录
+	sub, ok, err := s.List(ctx, "docs")
+	if err != nil || !ok || len(sub) != 2 {
+		t.Fatalf("List docs: ok=%v n=%d err=%v", ok, len(sub), err)
+	}
+	// 空目录 vs 未缓存目录的区分（ok 语义）
+	if _, ok, _ := s.List(ctx, "nonexistent"); ok {
+		t.Fatal("未缓存目录 ok 应为 false")
+	}
+	if err := s.Put(ctx, vfs.Info{Path: "empty", Name: "empty", IsDir: true}); err != nil {
+		t.Fatal(err)
+	}
+	items, ok, _ = s.List(ctx, "empty")
+	if !ok || len(items) != 0 {
+		t.Fatalf("空目录应 ok=true 且 0 项, ok=%v n=%d", ok, len(items))
+	}
+}
+
+func TestRenameCascades(t *testing.T) {
+	s := openT2(t)
+	seed(t, s)
+	ctx := context.Background()
+
+	if err := s.Rename(ctx, "docs", "documents"); err != nil {
+		t.Fatal(err)
+	}
+	sub, _, _ := s.List(ctx, "documents")
+	if len(sub) != 2 {
+		t.Fatalf("级联后 documents 应有 2 项, got %d", len(sub))
+	}
+	if _, ok, _ := s.List(ctx, "docs"); ok && len(must(t, s, "docs")) > 0 {
+		t.Fatal("旧路径应已无条目")
+	}
+	// Rename 是原地改写（非删除），旧路径无墓碑——写穿删除路径才留墓碑
+	if s.Tombstoned(ctx, "docs", time.Hour) {
+		t.Fatal("Rename 不应留墓碑（旧条目被改写而非删除）")
+	}
+}
+
+func must(t *testing.T, s *Store, dir string) []vfs.Info {
+	t.Helper()
+	items, _, err := s.List(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return items
+}
+
+func TestTombstoneBlocksAndExpires(t *testing.T) {
+	s := openT2(t)
+	seed(t, s)
+	ctx := context.Background()
+
+	if err := s.Delete(ctx, "top.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Tombstoned(ctx, "top.txt", time.Hour) {
+		t.Fatal("刚删除的路径应有墓碑")
+	}
+	if s.Tombstoned(ctx, "docs/a.txt", time.Hour) {
+		t.Fatal("未删除的路径不应有墓碑")
+	}
+	// TTL 过期后墓碑不再生效
+	if s.Tombstoned(ctx, "top.txt", time.Nanosecond) {
+		t.Fatal("过期墓碑不应生效")
+	}
+	// 过期墓碑可被 CleanTombstones 删掉
+	n, err := s.CleanTombstones(ctx, time.Nanosecond)
+	if err != nil || n != 1 {
+		t.Fatalf("应清理 1 行, got %d err=%v", n, err)
+	}
+}
+
+func TestClearDir(t *testing.T) {
+	s := openT2(t)
+	seed(t, s)
+	ctx := context.Background()
+
+	if err := s.ClearDir(ctx, "docs"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(must(t, s, "docs")); n != 0 {
+		t.Fatalf("ClearDir 后 docs 应为空, got %d", n)
+	}
+	if n := len(must(t, s, ".")); n != 2 {
+		t.Fatalf("其他条目应保留（pics/top.txt）, got %d", n)
+	}
+}
+
+// TestSyncAllDiffDelete：SyncAll 的差量同步——快照里没有的条目被删除
+// （走 json_each SQL 分支），快照里的保留。该 SQL 路径此前只靠真机 m2test。
+func TestSyncAllDiffDelete(t *testing.T) {
+	s := openT2(t)
+	seed(t, s) // 5 条
+	ctx := context.Background()
+
+	// 新快照：只剩 pics 与其一个文件（docs 树与 top.txt 被删）
+	snapshot := []vfs.Info{
+		{Path: "pics", Name: "pics", IsDir: true},
+		{Path: "pics/x.png", Name: "x.png", Size: 9},
+	}
+	var done int
+	if err := s.SyncAll(ctx, snapshot, func(n int) { done = n }); err != nil {
+		t.Fatalf("SyncAll 失败: %v", err)
+	}
+	if done != len(snapshot) {
+		t.Fatalf("进度应=快照条数 %d, got %d", len(snapshot), done)
+	}
+	// 快照条目在，被删的不在
+	if len(must(t, s, "pics")) != 1 {
+		t.Fatal("pics/x.png 应在缓存")
+	}
+	if items := must(t, s, "."); len(items) != 1 {
+		t.Fatalf("根应只剩 pics, got %v", names(items))
+	}
+	// SyncAll 清空墓碑（快照即权威，删除已被云端确认）
+	if s.Tombstoned(ctx, "docs", time.Hour) {
+		t.Fatal("SyncAll 后不应有墓碑残留")
+	}
+}
+
+func TestCountAndMeta(t *testing.T) {
+	s := openT2(t)
+	seed(t, s)
+	ctx := context.Background()
+
+	n, err := s.Count(ctx)
+	if err != nil || n != 5 {
+		t.Fatalf("Count 应 5, got %d err=%v", n, err)
+	}
+	if err := s.SetMeta(ctx, "k", "v"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.GetMeta(ctx, "k")
+	if err != nil || v != "v" {
+		t.Fatalf("GetMeta: %q err=%v", v, err)
+	}
+	// 索引状态
+	if !s.LastIndexed(ctx).IsZero() {
+		t.Fatal("未索引过 LastIndexed 应为零值")
+	}
+	if err := s.StartIndexing(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !s.IndexInterrupted(ctx) {
+		t.Fatal("StartIndexing 后未 Finish 应报中断")
+	}
+	if err := s.FinishIndexing(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s.IndexInterrupted(ctx) {
+		t.Fatal("Finish 后不应报中断")
+	}
+	if s.LastIndexed(ctx).IsZero() {
+		t.Fatal("Finish 后 LastIndexed 应有值")
+	}
+}
