@@ -432,14 +432,32 @@ func (a *App) searchPane(p *pane) {
 	})
 }
 
+// searchLocal 本地栏搜索：带深度与遍历总量上限——从主目录搜会递归
+// 近整个磁盘，期间搜索一直转圈。命中结果仍截断 200 条。
 func searchLocal(dir, q string) []vfs.Info {
 	if dir == "/" {
 		return nil // 根全盘搜索太大，仅支持进入子目录后搜
 	}
+	const (
+		maxDepth   = 8   // 目录层级上限（相对起始目录）
+		maxScanned = 5000 // 最多扫过的条目数，防巨目录
+	)
+	baseDepth := strings.Count(dir, "/")
 	var out []vfs.Info
-	filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			if err == nil && info.IsDir() && (info.Name() == ".git" || info.Name() == "node_modules") {
+	scanned := 0
+	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		scanned++
+		if scanned > maxScanned {
+			return filepath.SkipAll
+		}
+		if info.IsDir() {
+			// 深度超限不再下钻；包管理/构建目录整棵跳过（海量小文件）
+			if strings.Count(path, "/")-baseDepth >= maxDepth ||
+				info.Name() == ".git" || info.Name() == "node_modules" ||
+				info.Name() == "Library" || info.Name() == ".Trash" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -447,12 +465,12 @@ func searchLocal(dir, q string) []vfs.Info {
 		if strings.Contains(strings.ToLower(info.Name()), strings.ToLower(q)) {
 			vp := strings.TrimPrefix(path, "/")
 			out = append(out, vfs.Info{Path: vp, Name: info.Name(), Size: info.Size(), ModTime: info.ModTime()})
+			if len(out) >= 200 {
+				return filepath.SkipAll
+			}
 		}
 		return nil
 	})
-	if len(out) > 200 {
-		out = out[:200]
-	}
 	return out
 }
 
