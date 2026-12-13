@@ -579,9 +579,14 @@ func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
 	}}
 	n, copyErr := io.Copy(dst, pr)
 	closeErr := dst.Close()
-	_ = closeErr
 	if copyErr != nil {
 		return n, copyErr // part 保留，下次续传
+	}
+	if closeErr != nil {
+		// close 时 flush 失败（磁盘满等）：数据没真正落盘，绝不能当
+		// 完整处理（rename 成正式文件会产出截断却标"完成"的文件，
+		// 回迁场景会误删云端）。part 保留，下次续传/重试覆盖
+		return n, fmt.Errorf("写入落盘失败: %w", closeErr)
 	}
 	if base+n != t.Size {
 		// CDN 截断：part 保留续传
