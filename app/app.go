@@ -1089,6 +1089,11 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 			}
 		})
 		a.rowContextMenu(c, cell, p, e)
+		if p.side == "cloud" && !e.IsDir {
+			// 云端文件行可拖出到 Finder：Lazy 表示式在手势开始后才取内容
+			//（小文件直接下载字节；大文件拖不动，提示走右键下载）
+			a.setupCloudDragOut(c, cell, e)
+		}
 		if cell.RowDoubleClicked() {
 			openRow = row
 		}

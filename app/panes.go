@@ -6,12 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/transfer"
+	"github.com/wangs/cloudFile/temp"
 	"github.com/wangs/cloudFile/vfs"
 )
 
@@ -560,3 +563,50 @@ func (a *App) setupDrop(c *ui.Context, p *pane, col ui.Element) {
 // uploadLocalPaths 把一组本地路径加入上传队列（目标为云端栏当前目录）。
 // downloadToPane 把云端路径下载到本地栏当前目录。
 // ---------- 文件操作 ----------
+
+// cloudDragLimit 单个云端文件拖出到 Finder 的大小上限（手势开始时同步
+// 下载进临时文件，大文件会卡住拖拽；更大文件走右键下载）。
+const cloudDragLimit = 20 << 20
+
+// setupCloudDragOut 云端文件行拖出到 Finder：DragDataFrom 的回调在拖拽
+// 手势真正开始（移动过阈值）后才跑——此刻把文件下载到应用临时目录再以
+// FileData 提供，Finder 复制走的是本地路径。回调要求迅速返回且不能等
+// 主线程动作，所以 20MB 上限：超限返回空数据（Finder 落不下文件），
+// 右键下载是兜底路径。临时文件由 temp.Cleanup 按天回收。
+func (a *App) setupCloudDragOut(c *ui.Context, cell ui.Element, e vfs.Info) {
+	cell.DragDataFrom(func() transfer.Data {
+		logf("[拖出] %s size=%d", e.Path, e.Size)
+		if e.Size > cloudDragLimit {
+			logf("[拖出] %s 超过 20MB，请用右键下载", e.Path)
+			return transfer.Data{}
+		}
+		tmp, err := temp.Prepare(e.Size)
+		if err != nil {
+			logf("[拖出] 临时空间不足 %s: %v", e.Path, err)
+			return transfer.Data{}
+		}
+		rc, err := a.fs.Open(context.Background(), e.Path)
+		if err != nil {
+			logf("[拖出] 读取失败 %s: %v", e.Path, err)
+			return transfer.Data{}
+		}
+		defer rc.Close()
+		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			logf("[拖出] 写临时文件失败 %s: %v", e.Path, err)
+			return transfer.Data{}
+		}
+		n, cpErr := io.Copy(f, rc)
+		closeErr := f.Close()
+		if cpErr != nil || closeErr != nil || n != e.Size {
+			logf("[拖出] 下载不完整 %s: n=%d err=%v/%v", e.Path, n, cpErr, closeErr)
+			return transfer.Data{}
+		}
+		fd, ferr := transfer.FileData(tmp)
+		if ferr != nil {
+			logf("[拖出] 构建拖拽数据失败: %v", ferr)
+			return transfer.Data{}
+		}
+		return fd
+	})
+}
