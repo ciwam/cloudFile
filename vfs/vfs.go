@@ -40,7 +40,8 @@ type FS interface {
 	Stat(ctx context.Context, path string) (*Info, error)
 	// List 列出目录的直接子项（单层），目录需存在。path 为 "." 时列根。
 	List(ctx context.Context, path string) ([]Info, error)
-	// Walk 递归遍历整棵树（含根自身），前序遍历。用于全量索引。
+	// Walk 递归遍历 root 之下的所有条目（不含 root 自身；根 "." 时即全部
+	// 云端条目），前序遍历。用于全量索引。
 	Walk(ctx context.Context, root string, fn func(Info) error) error
 	// Open 读文件内容。
 	Open(ctx context.Context, path string) (io.ReadCloser, error)
