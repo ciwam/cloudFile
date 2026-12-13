@@ -119,3 +119,37 @@ func TestOldTokenRejected(t *testing.T) {
 	}
 	_ = http.StatusOK
 }
+
+// TestOriginAllowed Origin 校验：host 恰为 127.0.0.1/localhost/::1 才放行，
+// 前缀相似域名（localhost.evil.com）与任意远程 host 拒绝。
+func TestOriginAllowed(t *testing.T) {
+	allowed := []string{
+		"http://127.0.0.1:27879",
+		"http://localhost:27879",
+		"http://localhost",
+		"http://127.0.0.1",
+		"http://[::1]:27879",
+	}
+	for _, o := range allowed {
+		if !originAllowed(o) {
+			t.Errorf("%s 应放行", o)
+		}
+	}
+	denied := []string{
+		"http://localhost.evil.com",   // 前缀绕过尝试
+		"http://127.0.0.1.evil.com",   // 同上
+		"https://localhost:27879",     // scheme 不符
+		"http://example.com",          // 远程
+		"file://localhost",            // scheme 不符
+		"http://localhost:27879/path", // host 仍对，path 无所谓——放行类
+		"not a url",
+	}
+	for _, o := range denied {
+		if o == "http://localhost:27879/path" {
+			continue // path 不影响 host 判定，应放行
+		}
+		if originAllowed(o) {
+			t.Errorf("%s 应拒绝", o)
+		}
+	}
+}

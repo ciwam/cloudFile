@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,8 +197,10 @@ type rpcResponse struct {
 
 // handle POST /mcp：Streamable HTTP 入口。
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
-	// 安全：仅 localhost 已由监听地址保证；Origin 校验防 DNS rebinding
-	if o := r.Header.Get("Origin"); o != "" && !strings.HasPrefix(o, "http://127.0.0.1") && !strings.HasPrefix(o, "http://localhost") {
+	// 安全：仅 localhost 已由监听地址保证；Origin 校验防 DNS rebinding。
+	// 解析 URL 比对 host——HasPrefix 会被 http://localhost.evil.com 这类
+	// 解析到 127.0.0.1 的域名绕过。
+	if o := r.Header.Get("Origin"); o != "" && !originAllowed(o) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
@@ -212,6 +215,20 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// originAllowed Origin 头白名单：host 必须恰为 127.0.0.1 或 localhost
+// （任意端口），scheme 必须 http。解析失败一律拒绝。
+func originAllowed(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	host := u.Hostname() // 不带端口
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
