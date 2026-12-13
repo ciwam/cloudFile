@@ -51,6 +51,7 @@ type Task struct {
 	Batch       int  // 所属批次 ID，0 表示无批次
 	StartedAt   time.Time
 	ResultETag  string // 上传完成后的云端 ETag（写穿缓存用）
+	FinalRemote string // 上传实际落点（ConflictRename 改名后与 Remote 不同；写穿用）
 }
 
 // Queue 传输队列。
@@ -431,6 +432,7 @@ func (q *Queue) runUpload(t *Task, conflict vfs.Conflict) {
 		t2.State = StateVerifying
 		t2.Done = t2.Size
 		t2.ResultETag = info.ETag
+		t2.FinalRemote = info.Path // ConflictRename 改名后与 Remote 不同
 	})
 	q.setTask(t.ID, func(t2 *Task) {
 		t2.State = StateDone

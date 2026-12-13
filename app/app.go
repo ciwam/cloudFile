@@ -3,6 +3,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -205,10 +206,13 @@ func (a *App) wireTransferCallbacks() {
 			}
 			switch {
 			case tk.Kind == "upload" && tk.State == transfer.StateDone:
-				// 写穿：上传成功的文件立即进缓存，云端栏马上可见
-				name := filepath.Base(tk.Remote)
+				// 写穿：上传成功的文件立即进缓存，云端栏马上可见。
+				// ConflictRename 改名后实际落点在 FinalRemote——写原始路径
+				// 会产生幽灵条目（真实文件在 xxx(1).ext）
+				final := cmp.Or(tk.FinalRemote, tk.Remote)
+				name := filepath.Base(final)
 				_ = a.store.Put(context.Background(), vfs.Info{
-					Path: tk.Remote, Name: name, Size: tk.Size, ModTime: time.Now(), ETag: tk.ResultETag,
+					Path: final, Name: name, Size: tk.Size, ModTime: time.Now(), ETag: tk.ResultETag,
 				})
 				a.refreshPane(a.cloud)
 			case tk.Kind == "upload":
