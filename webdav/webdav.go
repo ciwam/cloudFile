@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wangs/cloudFile/vfs"
@@ -474,20 +475,81 @@ func (f *FS) Walk(ctx context.Context, root string, fn func(vfs.Info) error) err
 	return nil
 }
 
+// walkShallow 并发逐层遍历：串行对几十万目录要几十万次串行往返，太慢。
+// 每个目录一个 goroutine，semaphore 限 8 路并发；子目录由拉取方直接递归
+// 建任务（pending 计数归零即全树完成）。所有条目经 channel 送回主
+// goroutine 由 fn 串行消费——回调语义与串行版一致，上层无需加锁。123 盘
+// 限流由 do() 的 429 退避重试兜底。
 func (f *FS) walkShallow(ctx context.Context, root string, fn func(vfs.Info) error) error {
-	items, err := f.List(ctx, root)
-	if err != nil {
-		return err
-	}
-	for _, it := range items {
-		if err := fn(it); err != nil {
-			return err
-		}
-		if it.IsDir {
-			if err := f.walkShallow(ctx, it.Path, fn); err != nil {
-				return err
+	const concurrency = 8
+	sem := make(chan struct{}, concurrency)
+	items := make(chan vfs.Info, 256)
+	errCh := make(chan error, 1) // 首个 List 错误
+
+	// 消费者：主 goroutine 串行回调；fn 报错则取消 ctx 停止整个遍历
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var consumeErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for it := range items {
+			if err := fn(it); err != nil {
+				consumeErr = err
+				cancel()
+				for range items { // 排空，让生产者不再阻塞
+				}
+				return
 			}
 		}
+	}()
+
+	// 生产者：递归拉目录。sem 在各 goroutine 内部获取、defer 释放——
+	// 对称成对，父 goroutine 永不阻塞在 sem 上（只在 items 上，而消费者
+	// 一直在收），无死锁。walk 先声明再赋值：闭包体内自引用要求变量
+	// 已声明（:= 的初始化表达式里看不到变量自身）。
+	var wg sync.WaitGroup
+	var walk func(path string)
+	walk = func(path string) {
+		sem <- struct{}{}
+		defer wg.Done()
+		defer func() { <-sem }()
+		list, err := f.List(ctx, path)
+		if err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+			return
+		}
+		for _, it := range list {
+			if !it.IsDir {
+				continue
+			}
+			wg.Add(1)
+			go walk(it.Path)
+		}
+		for _, it := range list {
+			select {
+			case items <- it:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+	wg.Add(1)
+	go walk(root)
+
+	wg.Wait()
+	close(items)
+	<-done
+	if consumeErr != nil {
+		return consumeErr
+	}
+	select {
+	case err := <-errCh:
+		return err
+	default:
 	}
 	return nil
 }

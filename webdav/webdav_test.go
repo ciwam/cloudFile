@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/wangs/cloudFile/vfs"
@@ -218,6 +219,84 @@ func TestWalkGatewayTimeoutFallsBack(t *testing.T) {
 		t.Fatalf("回退后应遍历到 a.txt, got %v", seen)
 	}
 }
+
+// TestWalkShallowConcurrentDeepTree：并发逐层遍历的正确性——深树（3 层
+// 目录 + 分支）全部条目恰好回调一次、无遗漏无重复，深层路径完整。
+func TestWalkShallowConcurrentDeepTree(t *testing.T) {
+	// 内存目录树（键=全 vpath）：d1/{a1,d2/{b1,d3/{c1}}}, d4/{a2}
+	dirs := map[string][]string{
+		".":        {"d1", "d4"},
+		"d1":       {"a1", "d2"},
+		"d1/d2":    {"b1", "d3"},
+		"d1/d2/d3": {"c1"},
+		"d4":       {"a2"},
+	}
+	lists := 0
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Depth") == "infinity" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.Method != "PROPFIND" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		p := strings.Trim(r.URL.Path, "/")
+		p = strings.TrimPrefix(p, "webdav")
+		p = strings.Trim(p, "/")
+		if p == "" {
+			p = "."
+		}
+		kids, ok := dirs[p]
+		if !ok {
+			t.Logf("404 for path=%q method=%s", r.URL.Path, r.Method)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		lists++
+		var sb strings.Builder
+		sb.WriteString(`<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">`)
+		for _, k := range kids {
+			// href 是全路径（真实服务器语义）；子项是目录（全路径 p/k 或 k
+			// 在 dirs 键里）则加尾斜杠与 collection 类型
+			full := k
+			if p != "." {
+				full = p + "/" + k
+			}
+			href := "/webdav/" + full
+			if _, isDir := dirs[full]; isDir {
+				sb.WriteString(`<d:response><d:href>` + href + `/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`)
+			} else {
+				sb.WriteString(`<d:response><d:href>` + href + `</d:href><d:propstat><d:prop><d:getcontentlength>1</d:getcontentlength><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`)
+			}
+		}
+		sb.WriteString(`</d:multistatus>`)
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(207)
+		io.WriteString(w, sb.String())
+	})
+	_ = lists
+	var seen sync.Map
+	err := fs.Walk(context.Background(), ".", func(i vfs.Info) error {
+		seen.Store(i.Path, true)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("遍历失败: %v", err)
+	}
+	want := map[string]bool{"d1": true, "d4": true, "d1/a1": true, "d1/d2": true, "d1/d2/b1": true, "d1/d2/d3": true, "d1/d2/d3/c1": true, "d4/a2": true}
+	seen.Range(func(k, _ any) bool {
+		if !want[k.(string)] {
+			t.Errorf("多余的条目 %v", k)
+		}
+		delete(want, k.(string))
+		return true
+	})
+	for k := range want {
+		t.Errorf("遗漏条目 %v", k)
+	}
+}
+
 // TestPutOverwriteEtagMismatchSurfaces：覆盖后云端 ETag 未变化（服务器
 // 忽略条件写且覆盖未真正生效的模拟）时，Put 报错不静默返回成功。
 func TestPutOverwriteEtagMismatchSurfaces(t *testing.T) {
