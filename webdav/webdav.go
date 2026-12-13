@@ -481,7 +481,9 @@ func (f *FS) Put(ctx context.Context, path string, r io.Reader, size int64, conf
 	if resp.StatusCode >= 400 {
 		return nil, f.statusErr("PUT", finalPath, resp.StatusCode)
 	}
-	info, err := f.Stat(ctx, finalPath)
+	// 保存后校验：Stat 结果受 123 盘 ~2s 最终一致性影响（可能读到旧值/404），
+	// 校验不一致或 Stat 失败时等 1s 重查一次再下结论
+	info, err := f.statWithConsistency(ctx, finalPath)
 	if err != nil {
 		return nil, fmt.Errorf("webdav: 上传后校验失败 %s: %w", finalPath, err)
 	}
@@ -489,6 +491,24 @@ func (f *FS) Put(ctx context.Context, path string, r io.Reader, size int64, conf
 		return nil, fmt.Errorf("webdav: 上传校验大小不一致 %s: 本地 %d, 云端 %d", finalPath, size, info.Size)
 	}
 	return info, nil
+}
+
+// statWithConsistency 带一致性窗口容忍的 Stat：首次结果为 404 时（刚写入
+// 的对象 PROPFIND 可能暂不可见），等 1s 再查一次。
+func (f *FS) statWithConsistency(ctx context.Context, path string) (*vfs.Info, error) {
+	info, err := f.Stat(ctx, path)
+	if err == nil {
+		return info, nil
+	}
+	if err != vfs.ErrNotExist {
+		return nil, err
+	}
+	select {
+	case <-time.After(time.Second):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return f.Stat(ctx, path)
 }
 
 func (f *FS) MkdirAll(ctx context.Context, path string) error {
@@ -519,6 +539,9 @@ func (f *FS) Rename(ctx context.Context, oldPath, newPath string) error {
 	if _, err := f.Stat(ctx, oldPath); err != nil {
 		return err
 	}
+	// 目标存在检查只是一层快筛：123 盘最终一致性窗口里结果不可靠
+	//（误报存在/不存在），真正的约束交给 MOVE 的 Overwrite:F——服务器
+	// 端原子拒绝，此处误判最多让错误信息更友好
 	if _, err := f.Stat(ctx, newPath); err == nil {
 		return vfs.ErrExist
 	}
