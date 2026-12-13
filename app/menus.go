@@ -128,6 +128,9 @@ func (a *App) cloudRowMenu(c *ui.Context, rp closurePane, m *ui.Menu) {
 		for _, e := range es {
 			a.migratePaths = append(a.migratePaths, e.Path)
 		}
+		// 目标每次打开都回到默认（左侧当前目录），自选路径草稿清空
+		a.migrateCustom = false
+		a.migrateCustomDir = ""
 		a.confirmMigrate = true
 	}).Icon(icons.MenuDownload)
 	item("复制文件名", func() {

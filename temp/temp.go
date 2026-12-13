@@ -40,15 +40,25 @@ func Prepare(size int64) (string, error) {
 }
 
 // EnsureFree 检查 dir 所在卷的剩余空间是否够写 size 字节（含 10% 余量）。
+// dir 不存在时向上找最近的已存在祖先目录来查卷（不创建 dir——调用方
+// 可能传的是"将要成为文件"的路径，在这里建目录会顶掉目标文件名）。
 // 查不到剩余空间（卷类型不支持）时放行——预检失败不拦正常传输。
 func EnsureFree(dir string, size int64) error {
 	if size <= 0 {
 		return nil
 	}
-	if _, err := os.Stat(dir); err != nil {
-		_ = os.MkdirAll(dir, 0o755)
+	probe := dir
+	for {
+		if _, err := os.Stat(probe); err == nil {
+			break
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			break // 到根了，用根查
+		}
+		probe = parent
 	}
-	free, err := freeBytes(dir)
+	free, err := freeBytes(probe)
 	if err != nil {
 		return nil
 	}

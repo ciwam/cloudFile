@@ -63,21 +63,23 @@ type App struct {
 	pendingUploadPaths []string
 	confirmMigrate     bool
 	migratePaths       []string // 待下载的云端路径（多选时可多个）
+	migrateCustom      bool     // false=下载到左侧当前目录（默认），true=用户自选位置
+	migrateCustomDir   string   // 自选位置草稿（"选择…"填入，也可手输）
 	confirmDeleteCloud bool     // 云端删除确认框（WebDAV 删除即永久丢失）
 	confirmDeleteLocal bool     // 本地删除确认框（配置 ConfirmDelete 开启时）
 	deleteLocalPaths   []vfs.Info
 	deleteCloudPaths   []vfs.Info
-	confirmQuit     bool // 传输中退出确认框（OnBeforeQuit 拦下后弹）
-	quitPendingCount int  // 确认框显示的任务数
-	quitConfirmed   bool // 用户已在确认框点过"仍要退出"：OnBeforeQuit 放行（与 confirmQuit 分开——对话框关闭时 confirmQuit 复位，而 Quit() 会再次触发 OnBeforeQuit，此时必须放行）
+	confirmQuit        bool // 传输中退出确认框（OnBeforeQuit 拦下后弹）
+	quitPendingCount   int  // 确认框显示的任务数
+	quitConfirmed      bool // 用户已在确认框点过"仍要退出"：OnBeforeQuit 放行（与 confirmQuit 分开——对话框关闭时 confirmQuit 复位，而 Quit() 会再次触发 OnBeforeQuit，此时必须放行）
 
 	// 同名冲突三选对话框：pendingConflicts 是检测出的冲突清单（上传批次
 	// 在此暂停），选择后按策略入队；applyAll 记住"本次全部应用"的勾选
-	showConflict       bool
-	pendingConflicts   []uploadConflict
-	conflictChoice     string // "overwrite" / "skip" / "rename"（单选草稿）
-	conflictApplyAll   bool   // 本次上传全部应用此选择
-	conflictUpload     *pendingUpload // 冲突处理完要继续的上传批次
+	showConflict     bool
+	pendingConflicts []uploadConflict
+	conflictChoice   string         // "overwrite" / "skip" / "rename"（单选草稿）
+	conflictApplyAll bool           // 本次上传全部应用此选择
+	conflictUpload   *pendingUpload // 冲突处理完要继续的上传批次
 
 	showTrans bool
 

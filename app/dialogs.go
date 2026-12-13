@@ -112,7 +112,8 @@ func (a *App) dialogs(c *ui.Context) {
 		ui.Text(c, "覆盖后云端原文件不可恢复。").Wrap().FontSize(12).TextColor(t.Danger)
 		a.dialogActions(c, "继续上传", a.confirmConflict, a.cancelConflict)
 	})
-	// 下载（文件或整个文件夹回本地；可选下载后删云端副本——腾空间）
+	// 下载（文件或整个文件夹回本地；可选下载后删云端副本——腾空间）。
+	// 目标默认左侧当前目录，回车即确认；可改自选位置（选择…或手输路径）
 	ui.Modal(c, &a.confirmMigrate, func() {
 		t := c.Theme()
 		a.dialogTitle(c, "下载到本地")
@@ -122,6 +123,20 @@ func (a *App) dialogs(c *ui.Context) {
 			ui.Textf(c, "将把 %d 项下载到所选位置。", len(a.migratePaths)).Wrap()
 		}
 		ui.Text(c, "文件夹会递归下载整个目录树。").Wrap().TextColor(t.TextMuted)
+		// 目标位置：单选 左侧当前目录 / 自选
+		ui.Radio(c, &a.migrateCustom, false, "下载到左侧当前目录（"+localPath(a.local.cwd)+"）")
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Radio(c, &a.migrateCustom, true, "其他位置")
+			if a.migrateCustom {
+				if ui.TextInput(c, &a.migrateCustomDir).Grow(1).Placeholder("/Users/…").Submitted() {
+					a.confirmMigrate = false
+					a.startMigrateCustom(false)
+				}
+				if ui.Button(c.Key("migrate-pick"), "选择…").Clicked() {
+					a.pickDownloadDir()
+				}
+			}
+		})
 		ui.Text(c, "「下载并删云端副本」只在全部下载校验成功后删除，云端删除不可恢复。").Wrap().TextColor(t.Danger)
 		ui.Row(c).Gap(8).Justify(ui.End).Padding(10, 0, 0, 0).Children(func() {
 			if ui.Button(c, "取消").Clicked() {
@@ -130,11 +145,11 @@ func (a *App) dialogs(c *ui.Context) {
 			if ui.Button(c, "下载并删云端副本").Clicked() {
 				a.confirmMigrate = false
 				logf("[下载] 用户选择下载后删云端（%d 项）", len(a.migratePaths))
-				a.startMigrate(true)
+				a.startMigrateFromDialog(true)
 			}
 			if ui.PrimaryButton(c, "下载").Clicked() {
 				a.confirmMigrate = false
-				a.startMigrate(false)
+				a.startMigrateFromDialog(false)
 			}
 		})
 	})

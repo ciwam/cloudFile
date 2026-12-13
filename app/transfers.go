@@ -292,7 +292,9 @@ func (a *App) downloadTree(remote, destDir string) []int {
 		a.win.Update(func() { a.local.loadErr = "无法下载: " + err.Error() })
 		return nil
 	}
-	_ = os.MkdirAll(destDir, 0o755)
+	// 目录结构由 downloadOnce 逐文件 MkdirAll(Dir(local)) 创建——这里
+	// 不预建 destDir：单文件下载时 destDir 就是目标文件路径，预建会在
+	// 文件路径上造出同名目录，文件只能落成 a(1).txt
 	for _, it := range items {
 		name := strings.TrimPrefix(strings.TrimPrefix(it.Path, remote), "/")
 		if it.IsDir {
@@ -305,8 +307,66 @@ func (a *App) downloadTree(remote, destDir string) []int {
 	return ids
 }
 
-// startMigrate 下载云端条目到本地（多选时逐个入队），delRemote 时校验后删云端副本。
-func (a *App) startMigrate(delRemote bool) {
+// startMigrateFromDialog 按确认框里的目标选择启动下载：默认左侧当前目录
+// （回车/主按钮直达），勾了"其他位置"用草稿路径（手输）；"选择…"按钮
+// 选完系统目录立即开始（pickDownloadDir），不经过此函数。
+func (a *App) startMigrateFromDialog(delRemote bool) {
+	if len(a.migratePaths) == 0 {
+		return
+	}
+	if !a.migrateCustom {
+		a.startMigrate(localPath(a.local.cwd), delRemote)
+		return
+	}
+	dir := strings.TrimSpace(a.migrateCustomDir)
+	if dir == "" {
+		// 没填路径：退回系统选择框（老交互）
+		a.startMigrate("", delRemote)
+		return
+	}
+	if !filepath.IsAbs(dir) {
+		a.win.Update(func() { a.local.loadErr = "下载位置必须是绝对路径（/ 开头）" })
+		return
+	}
+	a.startMigrate(dir, delRemote)
+}
+
+// startMigrateCustom 手输路径回车直达（不经过"下载"主按钮）。
+func (a *App) startMigrateCustom(delRemote bool) {
+	if len(a.migratePaths) == 0 {
+		return
+	}
+	dir := strings.TrimSpace(a.migrateCustomDir)
+	if dir == "" || !filepath.IsAbs(dir) {
+		return
+	}
+	a.confirmMigrate = false
+	a.startMigrate(dir, delRemote)
+}
+
+// pickDownloadDir 系统目录选择框，选完立即开始下载（少一步确认）。
+func (a *App) pickDownloadDir() {
+	if len(a.migratePaths) == 0 {
+		return
+	}
+	win := a.win
+	a.Safego("pickDownloadDir", func() {
+		dirs, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择下载位置", Directory: true})
+		if err != nil || len(dirs) == 0 {
+			logf("[下载] 取消选择位置")
+			return
+		}
+		win.Update(func() {
+			a.migrateCustomDir = dirs[0]
+			a.confirmMigrate = false
+			a.startMigrate(dirs[0], false)
+		})
+	})
+}
+
+// startMigrate 下载云端条目到 dest（多选时逐个入队），delRemote 时校验后
+// 删云端副本。dest 为空时弹系统目录选择框（老交互，拖拽等入口仍可用）。
+func (a *App) startMigrate(dest string, delRemote bool) {
 	if len(a.migratePaths) == 0 {
 		return
 	}
@@ -314,10 +374,14 @@ func (a *App) startMigrate(delRemote bool) {
 	remotes := a.migratePaths
 	a.migratePaths = nil
 	a.Safego("uploadAndDeleteAwait", func() {
-		dests, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择下载位置", Directory: true})
-		if err != nil || len(dests) == 0 {
-			logf("[下载] 取消选择位置（%d 项未下载）", len(remotes))
-			return
+		dests := []string{dest}
+		if dest == "" {
+			var err error
+			dests, err = mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择下载位置", Directory: true})
+			if err != nil || len(dests) == 0 {
+				logf("[下载] 取消选择位置（%d 项未下载）", len(remotes))
+				return
+			}
 		}
 		logf("[下载] 开始 %d 项 → %s 删云端=%v", len(remotes), dests[0], delRemote)
 		// 删云端场景：先记下待删路径的云端 ETag 快照。下载期间条目被其他
@@ -330,17 +394,15 @@ func (a *App) startMigrate(delRemote bool) {
 				}
 			}
 		}
-		// 遍历是网络操作（fs.List），不放 win.Update 里同步跑；
-		// 入队经 win.Update 投递，回迁删除在全部入队后启动
+		// 遍历是网络操作（fs.List）。入队直接在此 goroutine 做（队列自带
+		// 锁）；showTrans 经 win.Update 投递，回迁删除在全部入队后启动
 		idsCh := make(chan []int, 1)
 		a.Safego("downloadTree", func() {
 			var ids []int
-			a.win.Update(func() {
-				for _, remote := range remotes {
-					ids = append(ids, a.downloadTree(remote, filepath.Join(dests[0], filepath.Base(remote)))...)
-				}
-				a.showTrans = true
-			})
+			for _, remote := range remotes {
+				ids = append(ids, a.downloadTree(remote, filepath.Join(dests[0], filepath.Base(remote)))...)
+			}
+			a.win.Update(func() { a.showTrans = true })
 			idsCh <- ids
 		})
 		ids := <-idsCh
