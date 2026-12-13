@@ -20,6 +20,7 @@ import (
 	"github.com/wangs/cloudFile/app/icons"
 	"github.com/wangs/cloudFile/cache"
 	"github.com/wangs/cloudFile/config"
+	"github.com/wangs/cloudFile/credentials"
 	"github.com/wangs/cloudFile/mcp"
 	"github.com/wangs/cloudFile/temp"
 	"github.com/wangs/cloudFile/transfer"
@@ -43,6 +44,11 @@ type App struct {
 	renameMode bool   // 重命名
 	renameSide string // 重命名目标栏（"local"/"cloud"）
 	renameName string
+
+	showReconnect           bool   // 重新连接（改服务器/账号/密码）对话框
+	reconnectServer         string // 输入草稿
+	reconnectUser, reconPwd string
+	reconnectName           string
 
 	showInfo  bool // 文件详细信息对话框
 	infoEntry *vfs.Info
@@ -77,6 +83,8 @@ type App struct {
 
 	// cloudName 云端栏显示名（来自凭据 WEBDAV_NAME，随网盘品牌变）。
 	cloudName string
+	// creds 凭据存取（重新连接入口用；测试构造 App 时可为 nil）
+	creds *credentials.Store
 
 	panelKind    int             // 底部面板：0=进度 1=记录 2=索引 3=日志
 	logLines     []string        // 应用日志环形缓冲（logf 写入，上限 logMaxLines）
@@ -124,8 +132,9 @@ func New(fs vfs.FS, store *cache.Store) *App {
 	return a
 }
 
-func Run(fs vfs.FS, store *cache.Store, cloudName string) error {
+func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName string) error {
 	a := New(fs, store)
+	a.creds = creds
 	a.cloudName = strings.TrimSpace(cloudName)
 	if a.cloudName == "" {
 		a.cloudName = "云端" // .env.local 未配 WEBDAV_NAME 时的默认

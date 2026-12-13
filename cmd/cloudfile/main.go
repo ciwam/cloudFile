@@ -67,7 +67,7 @@ func main() {
 	}
 
 	fs := webdav.New(webdav.Config{BaseURL: c.Server, Username: c.Username, Password: c.Password})
-	if err := app.Run(fs, store, c.Name); err != nil {
+	if err := app.Run(fs, store, creds, c.Name); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

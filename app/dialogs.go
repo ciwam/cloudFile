@@ -2,9 +2,15 @@
 package app
 
 import (
+	"cmp"
+	"context"
+	"strings"
+	"time"
+
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/wangs/cloudFile/app/icons"
+	"github.com/wangs/cloudFile/webdav"
 )
 
 func (a *App) dialogTitle(c *ui.Context, title string) {
@@ -142,6 +148,29 @@ func (a *App) dialogs(c *ui.Context) {
 			logf("[退出] 用户取消退出（%d 个任务进行中）", a.quitPendingCount)
 		})
 	})
+	// 重新连接：改服务器/账号/密码/显示名，保存后换 FS 立即生效
+	ui.Modal(c, &a.showReconnect, func() {
+		a.dialogTitle(c, "重新连接云端")
+		ui.Column(c).Gap(8).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "服务器").Width(60)
+				ui.TextInput(c, &a.reconnectServer).Grow(1).Placeholder("https://webdav.123pan.cn/webdav")
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "账号").Width(60)
+				ui.TextInput(c, &a.reconnectUser).Grow(1)
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "密码").Width(60)
+				ui.TextInput(c, &a.reconPwd).Grow(1).Password()
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "显示名").Width(60)
+				ui.TextInput(c, &a.reconnectName).Grow(1).Placeholder("右侧云端栏标题，留空用默认")
+			})
+		})
+		a.dialogActions(c, "重连", a.applyReconnect, func() { a.showReconnect = false })
+	})
 	// 设置：文件（本地启动目录）+ 扩展 → AI → 通过 MCP 连接的代理
 	ui.Modal(c, &a.showMCPSet, func() {
 		t := c.Theme()
@@ -157,6 +186,12 @@ func (a *App) dialogs(c *ui.Context) {
 			})
 			ui.Scroll(c).MaxHeight(460).Children(func() {
 				ui.Column(c).Fill().Gap(2).Children(func() {
+					a.settingsSection(c, "云端账号")
+					a.settingsRow(c, "连接的网盘", "改服务器/账号/密码后重新连接；密码密文存本地，密钥在系统钥匙串。", func() {
+						if ui.Button(c, "重新连接…").Clicked() {
+							a.openReconnect()
+						}
+					})
 					a.settingsSection(c, "文件")
 					a.settingsRow(c, "启动时打开的本地目录", "留空打开主目录。下次启动生效，保存后立即切换。", func() {
 						ui.TextInput(c, &a.startDirText).Grow(1).Shrink(1).Placeholder(mustHome())
@@ -230,4 +265,49 @@ func (a *App) settingsRow(c *ui.Context, title, desc string, control func()) {
 		})
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(control)
 	})
+}
+
+// openReconnect 打开重新连接对话框，草稿预填当前凭据。
+func (a *App) openReconnect() {
+	if a.creds == nil {
+		return
+	}
+	c, err := a.creds.Load()
+	if err != nil {
+		logf("[重连] 读凭据失败: %v", err)
+		return
+	}
+	a.reconnectServer, a.reconnectUser = c.Server, c.Username
+	a.reconPwd, a.reconnectName = c.Password, c.Name
+	a.showReconnect = true
+}
+
+// applyReconnect 保存凭据并重建 WebDAV 后端立即生效：换 FS（传输队列
+// 同步换）、云端栏回根刷新、显示名更新。失败（校验不通过）保留对话框。
+func (a *App) applyReconnect() {
+	server := strings.TrimSpace(a.reconnectServer)
+	user := strings.TrimSpace(a.reconnectUser)
+	if server == "" || user == "" || a.reconPwd == "" {
+		a.cloud.loadErr = "服务器、账号、密码都不能为空"
+		return
+	}
+	fs := webdav.New(webdav.Config{BaseURL: server, Username: user, Password: a.reconPwd})
+	// 连通性校验：列根目录，失败不换（旧凭据还在用）
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := fs.List(ctx, "."); err != nil {
+		logf("[重连] 校验失败 %s: %v", server, err)
+		a.cloud.loadErr = "连接失败: " + err.Error()
+		return
+	}
+	name := strings.TrimSpace(a.reconnectName)
+	if err := a.creds.Save(server, user, a.reconPwd, name); err != nil {
+		logf("[重连] 凭据保存失败（本次会话仍用新值）: %v", err)
+	}
+	a.fs = fs
+	a.tq.SetFS(fs)
+	a.cloudName = cmp.Or(name, "云端")
+	a.showReconnect = false
+	logf("[重连] 已切换到 %s 账号=%s 显示名=%s", server, user, a.cloudName)
+	a.navigatePane(a.cloud, ".")
 }
