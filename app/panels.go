@@ -338,7 +338,11 @@ func (a *App) indexPanel(c *ui.Context) {
 		ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center).Children(func() {
 			if a.idxRunning {
 				ui.Spinner(c)
-				ui.Text(c, "正在索引云端文件…").TextColor(t.TextMuted)
+				if a.idxDone > 0 {
+					ui.Textf(c, "正在索引云端文件…已检索 %d 个", a.idxDone).TextColor(t.TextMuted)
+				} else {
+					ui.Text(c, "正在索引云端文件…").TextColor(t.TextMuted)
+				}
 			} else if a.idxErr != "" {
 				ui.Text(c, "索引失败").TextColor(t.Danger)
 			} else if !last.IsZero() {

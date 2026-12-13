@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -31,6 +32,9 @@ type Config struct {
 type FS struct {
 	cfg  Config
 	http *http.Client
+	// long 与 http 同参，但响应头超时放大（infinity PROPFIND 全树扫描
+	// 服务端可能要数分钟才出响应头，普通 30s 必超时）。仅 Walk 用。
+	long *http.Client
 }
 
 func New(cfg Config) *FS {
@@ -38,26 +42,30 @@ func New(cfg Config) *FS {
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
-	transport := &http.Transport{
-		// 123 盘实测：HTTP/2 并发 PUT 会收到 PROTOCOL_ERROR，强制 HTTP/1.1。
-		// 置空 TLSNextProto 禁用 h2（Go 对 https 默认自动启用）。
-		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
-		ResponseHeaderTimeout: timeout, // 等响应头 30s：连不上/服务器卡死能及时失败
-	}
-	return &FS{
-		cfg: cfg,
-		http: &http.Client{
+	mk := func(headerTimeout time.Duration) *http.Client {
+		return &http.Client{
+			Transport: &http.Transport{
+				// 123 盘实测：HTTP/2 并发 PUT 会收到 PROTOCOL_ERROR，强制 HTTP/1.1。
+				// 置空 TLSNextProto 禁用 h2（Go 对 https 默认自动启用）。
+				TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+				ResponseHeaderTimeout: headerTimeout,
+			},
 			// 不设 Client.Timeout——它计入 body 全程收发，大文件传输超 30s 必被
 			// 掐断。请求卡死由 ctx 取消（传输任务取消）与 ResponseHeaderTimeout 兜底。
-			Transport: transport,
-			// GET 的 302 签名 URL 必须跟随；非 GET 的重定向不自动处理
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
 					return fmt.Errorf("webdav: too many redirects")
 				}
 				return nil
 			},
-		},
+		}
+	}
+	return &FS{
+		cfg:  cfg,
+		http: mk(timeout),
+		// 大树 PROPFIND：响应头等 15 分钟（TB 级文件树全树扫描，服务端
+		// 收集+传输都要时间；实测 2-3T 树 30s 必超时）
+		long: mk(15 * time.Minute),
 	}
 }
 
@@ -93,11 +101,16 @@ func retryableHTTP(code int) bool {
 	return code == http.StatusTooManyRequests || code >= 500
 }
 
-// do 执行请求；WebDAV 错误响应（207 内的 403/404 status 或非 2xx）转为
-// error。429/5xx 与网络瞬时错误（连接重置等）指数退避重试（1s/2s/4s），
-// body 需可重放——调用方传 strings.Reader 等.GetBytes 类型的即可，
-// 大文件 PUT 不经此函数（直接 newReq+Do，失败由队列层处理）。
+// do 用普通超时的 client 执行请求（绝大多数请求）。
 func (f *FS) do(ctx context.Context, method, path string, depth string, body io.Reader, contentType string) (*http.Response, error) {
+	return f.doWith(ctx, f.http, method, path, depth, body, contentType)
+}
+
+// doWith 指定 client 执行请求；WebDAV 错误响应（207 内的 403/404 status 或
+// 非 2xx）转为 error。429/5xx 与网络瞬时错误（连接重置等）指数退避重试
+// （1s/2s/4s），body 需可重放——调用方传 strings.Reader 等 GetBytes 类型
+// 的即可，大文件 PUT 不经此函数（直接 newReq+Do，失败由队列层处理）。
+func (f *FS) doWith(ctx context.Context, client *http.Client, method, path string, depth string, body io.Reader, contentType string) (*http.Response, error) {
 	var bodyBytes []byte
 	if body != nil {
 		b, err := io.ReadAll(body)
@@ -120,7 +133,7 @@ func (f *FS) do(ctx context.Context, method, path string, depth string, body io.
 		if bodyBytes != nil {
 			rd = strings.NewReader(string(bodyBytes))
 		}
-		resp, err := f.doOnce(ctx, method, path, depth, rd, contentType)
+		resp, err := f.doOnceWith(ctx, client, method, path, depth, rd, contentType)
 		if err == nil {
 			return resp, nil
 		}
@@ -161,7 +174,7 @@ func isNetError(err error) bool {
 	return errors.As(err, &ue)
 }
 
-func (f *FS) doOnce(ctx context.Context, method, path string, depth string, body io.Reader, contentType string) (*http.Response, error) {
+func (f *FS) doOnceWith(ctx context.Context, client *http.Client, method, path string, depth string, body io.Reader, contentType string) (*http.Response, error) {
 	req, err := f.newReq(ctx, method, f.url(path), body)
 	if err != nil {
 		return nil, err
@@ -172,7 +185,7 @@ func (f *FS) doOnce(ctx context.Context, method, path string, depth string, body
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	resp, err := f.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -237,8 +250,13 @@ func (f *FS) statusErr(method, path string, code int) error {
 // propfind 解析 multistatus 响应。keepSelf=false 时剔除基准路径自身（Depth:1 列目录用）；
 // Stat（Depth:0 对文件）响应 href 即目标自身，需以父目录为基准并 keepSelf=true。
 func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([]vfs.Info, error) {
+	return f.propfindWith(ctx, f.http, path, depth, keepSelf)
+}
+
+// propfindWith 用指定 client 发 PROPFIND（Walk 的 infinity 用长超时 client）。
+func (f *FS) propfindWith(ctx context.Context, client *http.Client, path, depth string, keepSelf bool) ([]vfs.Info, error) {
 	body := `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/><d:getetag/></d:prop></d:propfind>`
-	resp, err := f.do(ctx, "PROPFIND", path, depth, strings.NewReader(body), "application/xml")
+	resp, err := f.doWith(ctx, client, "PROPFIND", path, depth, strings.NewReader(body), "application/xml")
 	if err != nil {
 		return nil, err
 	}
@@ -406,9 +424,10 @@ func (f *FS) List(ctx context.Context, path string) ([]vfs.Info, error) {
 }
 
 // walkFallbackErr 判断 infinity PROPFIND 失败后是否值得回退逐层遍历：
-// 400/403/501 表示服务器不支持 Depth: infinity（或无权限递归），回退有
-// 意义。429（限流）/5xx/网络错误回退只会放大请求数、把限流打得更狠，
-// 直接报错让上层（索引/校验）按失败处理。
+// 400/403/501 表示服务器不支持 Depth: infinity（或无权限递归）；响应头
+// 超时/429/5xx/网络错误时回退——大树（TB 级）全树扫描服务端出不了响应
+// 头，长超时也未必够，逐层短请求慢但稳。逐层放大请求数可能加剧限流，
+// 但索引是用户显式触发的低频操作，可接受。
 func walkFallbackErr(err error) bool {
 	var se *statusError
 	if errors.As(err, &se) {
@@ -418,13 +437,21 @@ func walkFallbackErr(err error) bool {
 		return se.code == http.StatusBadRequest || se.code == http.StatusForbidden ||
 			se.code == http.StatusNotImplemented
 	}
-	return false // 网络错误/429/5xx 不回退
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		var ne net.Error
+		if errors.As(ue.Err, &ne) && ne.Timeout() {
+			return true // 响应头超时：大树扫描超出了超时上限，回退逐层
+		}
+	}
+	return false
 }
 
 func (f *FS) Walk(ctx context.Context, root string, fn func(vfs.Info) error) error {
-	// 123 盘支持 Depth: infinity，优先尝试；仅对"不支持"类错误回退逐层遍历。
-	// keepSelf=false 剔除 root 自身——Walk 语义是 root 之下的条目。
-	items, err := f.propfind(ctx, root, "infinity", false)
+	// 123 盘支持 Depth: infinity，优先尝试（长超时 client：全树扫描服务端
+	// 响应头可能要数分钟）；keepSelf=false 剔除 root 自身——Walk 语义是
+	// root 之下的条目。
+	items, err := f.propfindWith(ctx, f.long, root, "infinity", false)
 	if err != nil {
 		if !walkFallbackErr(err) {
 			return err
