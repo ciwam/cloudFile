@@ -574,10 +574,21 @@ func (a *App) startIndexJob(verifyOnly bool) {
 	}
 	a.Safego("startIndexJob", func() {
 		defer cancel()
+		// 进度节流：十万级条目逐条 win.Update 会把主线程消息队列灌满，
+		// 索引期间 UI 卡顿。每 progressStep 条（或收尾）投递一次足够顺滑。
+		const progressStep = 200
+		lastPosted := -progressStep
+		progress := func(done int) {
+			if done-lastPosted < progressStep {
+				return
+			}
+			lastPosted = done
+			a.win.Update(func() { a.idxDone = done })
+		}
 		var items []vfs.Info
 		err := a.fs.Walk(ctx, ".", func(i vfs.Info) error {
 			items = append(items, i)
-			a.win.Update(func() { a.idxDone = len(items) })
+			progress(len(items))
 			return nil
 		})
 		if err != nil {
@@ -585,10 +596,9 @@ func (a *App) startIndexJob(verifyOnly bool) {
 			return
 		}
 		a.win.Update(func() { a.idxTotal = len(items) })
-		err = a.store.SyncAll(ctx, items, func(done int) {
-			a.win.Update(func() { a.idxDone = done })
-		})
-		a.win.Update(func() {
+		err = a.store.SyncAll(ctx, items, progress)
+		a.win.Update(func() { // 收尾必投递（进度终值 + 结果）
+			a.idxDone = len(items)
 			if err == nil && !verifyOnly {
 				_ = a.store.FinishIndexing(context.Background())
 			}
