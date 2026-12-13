@@ -466,6 +466,34 @@ func (f *FS) Open(ctx context.Context, path string) (io.ReadCloser, error) {
 	return resp.Body, nil
 }
 
+// OpenRange 从 offset 字节处开始读（断点续传）。CDN/服务器不支持 Range
+// 时（状态 200 而非 206，说明整个文件被重发）报错，调用方退回整文件。
+func (f *FS) OpenRange(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+	if offset <= 0 {
+		return f.Open(ctx, path)
+	}
+	req, err := f.newReq(ctx, "GET", f.url(path), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	resp, err := f.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		resp.Body.Close()
+		return nil, fmt.Errorf("webdav: Range 起点越界（%d，文件可能已变小）", offset)
+	}
+	// 200 = 服务器忽略 Range 重发整个文件；续传前提不成立必须报错，
+	// 否则把整文件追加到半截文件后面会得到损坏的数据
+	if resp.StatusCode != http.StatusPartialContent {
+		resp.Body.Close()
+		return nil, fmt.Errorf("webdav: 服务器不支持 Range（返回 %d）", resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
 // resolveConflict 检查目标是否存在，按策略返回：ok=false 表示跳过。
 func (f *FS) resolveConflict(ctx context.Context, path string, conflict vfs.Conflict) (newPath string, existingETag string, ok bool, err error) {
 	info, statErr := f.Stat(ctx, path)

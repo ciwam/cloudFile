@@ -22,6 +22,7 @@ type persistedTask struct {
 	DeleteAfter bool      `json:"delete_after,omitempty"`
 	Batch       int       `json:"batch,omitempty"`
 	StartedAt   time.Time `json:"started_at,omitempty"`
+	ETag        string    `json:"etag,omitempty"` // 下载快照（续传校验用）
 }
 
 // persistedFile 落盘文件结构：活跃任务（退出时未到终态）+ 传输历史。
@@ -113,6 +114,7 @@ func persistTask(t Task) persistedTask {
 		ID: t.ID, Kind: t.Kind, Remote: t.Remote, Local: t.Local,
 		Size: t.Size, State: t.State, Err: t.Err,
 		DeleteAfter: t.DeleteAfter, Batch: t.Batch, StartedAt: t.StartedAt,
+		ETag: t.ETag,
 	}
 }
 
@@ -121,5 +123,6 @@ func taskFromPersisted(p persistedTask) Task {
 		ID: p.ID, Kind: p.Kind, Remote: p.Remote, Local: p.Local,
 		Size: p.Size, State: p.State, Err: p.Err,
 		DeleteAfter: p.DeleteAfter, Batch: p.Batch, StartedAt: p.StartedAt,
+		ETag: p.ETag,
 	}
 }

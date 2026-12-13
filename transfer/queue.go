@@ -54,6 +54,7 @@ type Task struct {
 	Batch       int  // 所属批次 ID，0 表示无批次
 	StartedAt   time.Time
 	ResultETag  string // 上传完成后的云端 ETag（写穿缓存用）
+	ETag        string // 下载入队时的云端 ETag 快照（断点续传校验：变了从头下）
 	FinalRemote string // 上传实际落点（ConflictRename 改名后与 Remote 不同；写穿用）
 	Speed       int64  // 当前瞬时速度（字节/秒，滑动窗口 2s）
 }
@@ -373,7 +374,12 @@ func (q *Queue) trashWithRetry(t *Task) {
 // EnqueueDownload 添加下载任务。同一 (云端路径, 本地落点) 已有进行中的
 // 任务（排队/传输/校验中）时直接返回既有任务——重复入队（连点两次下载、
 // 目录+单文件混合选择）会产生两个 goroutine 同时写同一文件互相覆盖。
+// etag 是入队时的云端快照（断点续传校验用，可为空）。
 func (q *Queue) EnqueueDownload(remote, local string, size int64) *Task {
+	return q.EnqueueDownloadETag(remote, local, size, "")
+}
+
+func (q *Queue) EnqueueDownloadETag(remote, local string, size int64, etag string) *Task {
 	q.mu.Lock()
 	for _, t := range q.tasks {
 		if t.Kind == "download" && t.Remote == remote && t.Local == local {
@@ -386,7 +392,7 @@ func (q *Queue) EnqueueDownload(remote, local string, size int64) *Task {
 		}
 	}
 	q.nextID++
-	t := &Task{ID: q.nextID, Kind: "download", Remote: remote, Local: local, Size: size, State: StatePending}
+	t := &Task{ID: q.nextID, Kind: "download", Remote: remote, Local: local, Size: size, State: StatePending, ETag: etag}
 	q.tasks = append(q.tasks, t)
 	q.mu.Unlock()
 	logf("[队列] 入队下载 #%d %s → %s size=%d", t.ID, remote, local, size)
@@ -529,9 +535,18 @@ func (q *Queue) runDownload(t *Task) {
 	q.taskDone(t)
 }
 
-// downloadOnce 单次下载尝试，返回写入字节数。
+// downloadOnce 单次下载尝试，返回本尝试新写入的字节数。半成品文件
+// （.part 后缀）保留作断点：磁盘上有 part 且云端支持 Range 时从已下
+// 字节续传；云端文件已变（ETag 不符）或 Range 不可用时从头重下。
 func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
-	rc, err := q.fs.Open(ctx, t.Remote)
+	partPath := t.Local + ".part"
+	var have int64
+	if st, err := os.Stat(partPath); err == nil && t.Size > 0 && st.Size() < t.Size {
+		have = st.Size()
+	}
+	// 续传前提：云端文件还是当初要下的那个（ETag 与入队时一致）。
+	// 快照来自入队时的目录列表；没有 ETag（后端不提供）不续传——安全优先。
+	rc, err := q.openResume(ctx, t, have)
 	if err != nil {
 		return 0, err
 	}
@@ -539,32 +554,80 @@ func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(t.Local), 0o755); err != nil {
 		return 0, err
 	}
-	// 绝不静默覆盖：本地已有同名文件时自动改名 name(1).ext（与上传的
-	// ConflictRename 语义一致），并在任务上记下最终落点
+	resumed := have > 0
+	if resumed {
+		logf("[队列] 续传 #%d %s 从 %d/%d 字节", t.ID, t.Remote, have, t.Size)
+	}
+	// 续传：追加写半成品；从头：覆盖写（清掉旧 part）
+	var dst *os.File
+	if resumed {
+		dst, err = os.OpenFile(partPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	} else {
+		dst, err = os.Create(partPath)
+	}
+	if err != nil {
+		return 0, err
+	}
+	// 已传字节含半成品基数（进度条连续）
+	base := have
+	pr := &progressReader{r: rc, total: t.Size - base, onProgress: func(done int64, sp int64) {
+		q.setTask(t.ID, func(t2 *Task) { t2.Done = base + done; t2.Speed = sp })
+	}}
+	n, copyErr := io.Copy(dst, pr)
+	closeErr := dst.Close()
+	_ = closeErr
+	if copyErr != nil {
+		return n, copyErr // part 保留，下次续传
+	}
+	if base+n != t.Size {
+		// CDN 截断：part 保留续传
+		return n, fmt.Errorf("下载不完整: 累计 %d / %d 字节", base+n, t.Size)
+	}
+	// 下载完整：落成正式文件（绝不静默覆盖：已有同名自动改名）
 	local := t.Local
 	if _, err := os.Stat(local); err == nil {
 		local = uniqueLocalPath(local)
 	}
-	dst, err := os.Create(local)
-	if err != nil {
-		return 0, err
-	}
-	pr := &progressReader{r: rc, total: t.Size, onProgress: func(done int64, sp int64) {
-		q.setTask(t.ID, func(t2 *Task) { t2.Done = done; t2.Speed = sp })
-	}}
-	n, copyErr := io.Copy(dst, pr)
-	closeErr := dst.Close()
-	if copyErr != nil {
-		os.Remove(local) // 清理半成品
-		return n, copyErr
-	}
-	if closeErr != nil {
-		return n, closeErr
+	if err := os.Rename(partPath, local); err != nil {
+		return n, err
 	}
 	if local != t.Local {
 		q.setTask(t.ID, func(t2 *Task) { t2.Local = local })
 	}
 	return n, nil
+}
+
+// openResume 打开下载流：have>0 且后端支持 Range 时从偏移续传，否则
+// 整文件下载。云端文件已变（ETag 与入队时不符）删旧 part 从头下。
+func (q *Queue) openResume(ctx context.Context, t *Task, have int64) (io.ReadCloser, error) {
+	if have <= 0 {
+		return q.fs.Open(ctx, t.Remote)
+	}
+	// 下载期间文件被其他端修改的不能续传（拼接出来是错的）。入队快照
+	// 带 ETag 时与云端现值比对；没有 ETag（后端不提供）不冒进——从头下。
+	if t.ETag != "" {
+		st, err := q.fs.Stat(ctx, t.Remote)
+		if err != nil {
+			return nil, err
+		}
+		if st.ETag != "" && st.ETag != t.ETag {
+			logf("[队列] #%d 云端文件已变（ETag 不符），从头下载", t.ID)
+			_ = os.Remove(t.Local + ".part")
+			return q.fs.Open(ctx, t.Remote)
+		}
+	}
+	rr, ok := q.fs.(vfs.RangeReader)
+	if !ok {
+		return q.fs.Open(ctx, t.Remote)
+	}
+	rc, err := rr.OpenRange(ctx, t.Remote, have)
+	if err != nil {
+		// Range 不可用：退回整文件，旧 part 作废
+		logf("[队列] #%d 续传不可用（%v），从头下载", t.ID, err)
+		_ = os.Remove(t.Local + ".part")
+		return q.fs.Open(ctx, t.Remote)
+	}
+	return rc, nil
 }
 
 // uniqueLocalPath 生成 name(1).ext、name(2).ext……第一个不存在的本地路径。
@@ -718,7 +781,7 @@ func (q *Queue) Retry(id int) *Task {
 		deleteAfter := src.DeleteAfter && src.State == StateFailed
 		return q.EnqueueUploadBatch(src.Local, src.Remote, src.Size, vfs.ConflictRename, deleteAfter, src.Batch)
 	}
-	return q.EnqueueDownload(src.Remote, src.Local, src.Size)
+	return q.EnqueueDownloadETag(src.Remote, src.Local, src.Size, src.ETag)
 }
 
 // StatesByID 返回指定任务 ID 的状态拷贝（找不到的 ID 不在结果里）。
@@ -785,7 +848,7 @@ func (q *Queue) Restore(saved []Task) {
 		t := &Task{
 			ID: q.nextID, Kind: st.Kind, Remote: st.Remote, Local: st.Local,
 			Size: st.Size, State: StateInterrupted, Err: "上次退出时中断",
-			Batch: 0, StartedAt: st.StartedAt,
+			Batch: 0, StartedAt: st.StartedAt, ETag: st.ETag,
 		}
 		q.tasks = append(q.tasks, t)
 		logf("[队列] 恢复中断任务 #%d %s %s", t.ID, t.Kind, t.Remote)

@@ -54,3 +54,10 @@ type FS interface {
 	// Delete 删除文件或目录（递归）。不存在返回 ErrNotExist。
 	Delete(ctx context.Context, path string) error
 }
+
+// RangeReader 支持从指定偏移读取文件内容的后端实现此可选接口（断点续传
+// 用）：OpenRange(ctx, path, offset) 返回从 offset 字节起到文件末尾的
+// 流。后端不支持时类型断言失败，调用方退回整文件下载。
+type RangeReader interface {
+	OpenRange(ctx context.Context, path string, offset int64) (io.ReadCloser, error)
+}

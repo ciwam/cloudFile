@@ -237,3 +237,53 @@ func TestPutOverwriteWeakETag(t *testing.T) {
 		t.Fatalf("弱 ETag 的 If-Match 应为 W/\"weak-1\", got %q", gotIfMatch)
 	}
 }
+
+// TestOpenRange：OpenRange 带 Range 头请求，服务器回 206 时返回剩余内容；
+// 服务器忽略 Range 回 200 时必须报错（续传前提不成立，追加会拼坏数据）。
+func TestOpenRange(t *testing.T) {
+	var gotRange string
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			w.WriteHeader(405)
+			return
+		}
+		gotRange = r.Header.Get("Range")
+		if gotRange == "" {
+			w.Write([]byte("full"))
+			return
+		}
+		if gotRange == "bytes=2-" {
+			w.WriteHeader(206)
+			w.Write([]byte("cdef"))
+			return
+		}
+		// 模拟不支持 Range：整文件 200
+		w.Write([]byte("full"))
+	})
+	rc, err := fs.OpenRange(context.Background(), "f.txt", 2)
+	if err != nil {
+		t.Fatalf("206 续传应成功: %v", err)
+	}
+	b, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(b) != "cdef" {
+		t.Fatalf("续传内容 = %q, want cdef", b)
+	}
+	if gotRange != "bytes=2-" {
+		t.Fatalf("Range 头 = %q", gotRange)
+	}
+	// 服务器忽略 Range（200）必须报错
+	if _, err := fs.OpenRange(context.Background(), "f.txt", 99); err == nil {
+		t.Fatal("200 响应必须报错，不得当作续传流")
+	}
+	// offset<=0 退回 Open
+	rc, err = fs.OpenRange(context.Background(), "f.txt", 0)
+	if err != nil {
+		t.Fatalf("offset 0 退回 Open: %v", err)
+	}
+	b, _ = io.ReadAll(rc)
+	rc.Close()
+	if string(b) != "full" {
+		t.Fatalf("Open 内容 = %q", b)
+	}
+}

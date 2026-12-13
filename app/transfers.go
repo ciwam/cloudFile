@@ -75,7 +75,7 @@ func (a *App) downloadToPane(remotePaths []string) {
 			}(remote)
 			continue
 		}
-		a.tq.EnqueueDownload(remote, dest, info.Size)
+		a.tq.EnqueueDownloadETag(remote, dest, info.Size, info.ETag)
 	}
 	a.showTrans = true // 拖拽传输自动展开进度面板
 	a.win.Invalidate()
@@ -103,7 +103,7 @@ func (a *App) openRemoteFile(e vfs.Info) {
 			win.Update(func() { a.cloud.loadErr = "无法打开: " + err.Error() })
 			return
 		}
-		t := a.tq.EnqueueDownload(e.Path, local, e.Size)
+		t := a.tq.EnqueueDownloadETag(e.Path, local, e.Size, e.ETag)
 		tk, ok := <-a.tq.Done(t.ID)
 		if !ok || tk.State != transfer.StateDone {
 			os.Remove(local)
@@ -299,7 +299,7 @@ func (a *App) downloadTree(remote, destDir string) []int {
 			ids = append(ids, a.downloadTree(it.Path, filepath.Join(destDir, name))...)
 			continue
 		}
-		t := a.tq.EnqueueDownload(it.Path, filepath.Join(destDir, name), it.Size)
+		t := a.tq.EnqueueDownloadETag(it.Path, filepath.Join(destDir, name), it.Size, it.ETag)
 		ids = append(ids, t.ID)
 	}
 	return ids
