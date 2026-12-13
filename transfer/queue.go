@@ -246,6 +246,22 @@ func (q *Queue) EnqueueUploadBatch(local, remote string, size int64, conflict vf
 	return t
 }
 
+// EnqueueFailed 登记一个直接失败的占位任务：入队前就失败的文件（本地
+// 读不到、目录创建失败）借此进批次计数，批次不会按"全部成功"假收尾。
+func (q *Queue) EnqueueFailed(name string, batch int, err error) *Task {
+	q.mu.Lock()
+	q.nextID++
+	t := &Task{ID: q.nextID, Kind: "upload", Local: name, Remote: name, State: StateFailed, Batch: batch, Err: err.Error()}
+	q.tasks = append(q.tasks, t)
+	if batch > 0 && q.batchSeen != nil {
+		q.batchSeen[batch]++
+	}
+	q.mu.Unlock()
+	logf("[队列] 登记 #%d 入队即失败 %s: %v", t.ID, name, err)
+	q.notify()
+	return t
+}
+
 // SetBatchCompletion 注册批次完成回调（failed=失败数）。
 func (q *Queue) SetBatchCompletion(batch int, fn func(failed int)) {
 	q.mu.Lock()
