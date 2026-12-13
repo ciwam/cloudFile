@@ -819,6 +819,9 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 			if p.loadErr != "" {
 				ui.Icon(c, icons.X).Size(12, 12).TextColor(t.Danger)
 				ui.Text(c, p.loadErr).TextColor(t.Danger).SingleLine()
+			} else if p.stale {
+				ui.Icon(c, icons.X).Size(12, 12).TextColor(t.TextMuted)
+				ui.Textf(c, "%d 项 · 未同步（校验失败，显示缓存）", len(p.entries)).TextColor(t.TextMuted)
 			} else if p.query != "" {
 				ui.Textf(c, "搜索 %q · %d 项", p.query, len(p.results)).TextColor(t.TextMuted)
 			} else {

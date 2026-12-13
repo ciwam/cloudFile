@@ -20,6 +20,7 @@ type pane struct {
 	entries   []vfs.Info
 	loading   bool
 	loadErr   string
+	stale     bool // 云端校验失败：正在显示缓存数据（可能与云端不同步）
 	query     string // 本栏搜索词
 	results   []vfs.Info
 	searching bool
@@ -72,6 +73,7 @@ func (a *App) refreshPane(p *pane) {
 	// entries 还是旧目录，selectOnLoad 会在旧目录上被误消费
 	p.loading = true
 	p.loadErr = ""
+	p.stale = false
 	cwd := p.snapshotCwd()
 	go func() {
 		entries, err := a.loadPane(p, cwd)
@@ -199,8 +201,20 @@ func (a *App) verifyDirAsync(dir string) {
 	go func() {
 		cloud, err := a.fs.List(context.Background(), dir)
 		if err != nil {
-			return // 校验失败静默降级，继续用缓存
+			// 校验失败降级用缓存：UI 标注"未同步"（需求验收口径——
+			// 不白屏不卡死，但用户得知道数据可能过期）
+			a.win.Update(func() {
+				if a.cloud.cwd == dir {
+					a.cloud.stale = true
+				}
+			})
+			return
 		}
+		a.win.Update(func() {
+			if a.cloud.cwd == dir {
+				a.cloud.stale = false
+			}
+		})
 		now := time.Now()
 		cloudSet := map[string]vfs.Info{}
 		for _, e := range cloud {
