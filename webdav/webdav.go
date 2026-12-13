@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -86,8 +87,81 @@ func (f *FS) newReq(ctx context.Context, method, url string, body io.Reader) (*h
 	return req, nil
 }
 
-// do 执行请求；WebDAV 错误响应（207 内的 403/404 status 或非 2xx）转为 error。
+// retryableHTTP 判断状态码是否值得重试：429（限流）与 5xx（服务端瞬时
+// 故障）按退避重试；4xx 其余是请求本身的问题，重试无意义。
+func retryableHTTP(code int) bool {
+	return code == http.StatusTooManyRequests || code >= 500
+}
+
+// do 执行请求；WebDAV 错误响应（207 内的 403/404 status 或非 2xx）转为
+// error。429/5xx 与网络瞬时错误（连接重置等）指数退避重试（1s/2s/4s），
+// body 需可重放——调用方传 strings.Reader 等.GetBytes 类型的即可，
+// 大文件 PUT 不经此函数（直接 newReq+Do，失败由队列层处理）。
 func (f *FS) do(ctx context.Context, method, path string, depth string, body io.Reader, contentType string) (*http.Response, error) {
+	var bodyBytes []byte
+	if body != nil {
+		b, err := io.ReadAll(body)
+		if err != nil {
+			return nil, err
+		}
+		bodyBytes = b
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			// 退避 1s/2s；ctx 取消立即返回
+			select {
+			case <-time.After(time.Duration(1<<(attempt-1)) * time.Second):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		var rd io.Reader
+		if bodyBytes != nil {
+			rd = strings.NewReader(string(bodyBytes))
+		}
+		resp, err := f.doOnce(ctx, method, path, depth, rd, contentType)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		// 网络层瞬时错误（超时/连接重置）也重试；ctx 取消不重试
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var he *httpError
+		if !errors.As(err, &he) || !retryableHTTP(he.code) {
+			// 网络错误（非 HTTP 状态）重试，HTTP 4xx 不重试
+			if !isNetError(err) {
+				return nil, err
+			}
+		}
+	}
+	return nil, lastErr
+}
+
+// httpError 带 HTTP 状态码的错误（重试判断用）。
+type httpError struct {
+	method string
+	path   string
+	code   int
+}
+
+func (e *httpError) Error() string {
+	return fmt.Sprintf("webdav: %s %s -> HTTP %d", e.method, e.path, e.code)
+}
+
+// isNetError 判断是否网络层错误（URL 错误等，非 HTTP 状态错误）。
+func isNetError(err error) bool {
+	var he *httpError
+	if errors.As(err, &he) {
+		return false
+	}
+	var ue *url.Error
+	return errors.As(err, &ue)
+}
+
+func (f *FS) doOnce(ctx context.Context, method, path string, depth string, body io.Reader, contentType string) (*http.Response, error) {
 	req, err := f.newReq(ctx, method, f.url(path), body)
 	if err != nil {
 		return nil, err
@@ -101,6 +175,13 @@ func (f *FS) do(ctx context.Context, method, path string, depth string, body io.
 	resp, err := f.http.Do(req)
 	if err != nil {
 		return nil, err
+	}
+	// 可重试的错误保持 httpError 形态供 do() 判断；其余（404/409/403 等）
+	// 立即走 statusErr 映射出 ErrNotExist/友好文案——调用方依赖这些语义。
+	retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+	if retryable {
+		resp.Body.Close()
+		return nil, &httpError{method, path, resp.StatusCode}
 	}
 	if method == "PROPFIND" {
 		if resp.StatusCode != 207 {
@@ -116,12 +197,15 @@ func (f *FS) do(ctx context.Context, method, path string, depth string, body io.
 	return resp, nil
 }
 
+// statusErr 非 2xx 的错误映射。403（无流量额度/权限）单独说明常见原因。
 func (f *FS) statusErr(method, path string, code int) error {
 	switch code {
 	case http.StatusNotFound:
 		return vfs.ErrNotExist
 	case http.StatusConflict:
 		return vfs.ErrNotExist // 父目录不存在，123 盘返回 409
+	case http.StatusForbidden:
+		return fmt.Errorf("webdav: %s %s -> HTTP 403（检查流量额度/会员状态/应用密码权限）", method, path)
 	}
 	return fmt.Errorf("webdav: %s %s -> HTTP %d", method, path, code)
 }
