@@ -367,9 +367,21 @@ func (q *Queue) trashWithRetry(t *Task) {
 	q.setTask(t.ID, func(t2 *Task) { t2.Err = "上传成功但删除本地失败" })
 }
 
-// EnqueueDownload 添加下载任务。
+// EnqueueDownload 添加下载任务。同一 (云端路径, 本地落点) 已有进行中的
+// 任务（排队/传输/校验中）时直接返回既有任务——重复入队（连点两次下载、
+// 目录+单文件混合选择）会产生两个 goroutine 同时写同一文件互相覆盖。
 func (q *Queue) EnqueueDownload(remote, local string, size int64) *Task {
 	q.mu.Lock()
+	for _, t := range q.tasks {
+		if t.Kind == "download" && t.Remote == remote && t.Local == local {
+			switch t.State {
+			case StatePending, StateRunning, StateVerifying:
+				q.mu.Unlock()
+				logf("[队列] 去重 #%d（同目标已在下载中），复用既有任务", t.ID)
+				return t
+			}
+		}
+	}
 	q.nextID++
 	t := &Task{ID: q.nextID, Kind: "download", Remote: remote, Local: local, Size: size, State: StatePending}
 	q.tasks = append(q.tasks, t)
