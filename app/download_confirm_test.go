@@ -134,3 +134,26 @@ func TestDownloadDialogCustomDest(t *testing.T) {
 		t.Fatalf("落点应为自选路径下: %+v", tasks)
 	}
 }
+
+// TestDownloadTreeSingleFile 单文件路径走 downloadTree 必须入队（此前
+// List 对文件返回空列表，下载无声无息什么都不做）。
+func TestDownloadTreeSingleFile(t *testing.T) {
+	opened := make(chan string, 4)
+	store, err := cache.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := &dlCaptureFS{opened: opened}
+	a := &App{fs: fs, store: store, tq: transfer.NewQueue(), panelHeight: 190, cloudName: "t"}
+	a.tq.SetFS(fs)
+
+	dest := filepath.Join(t.TempDir(), "out", "f.dmg")
+	ids := a.downloadTree("Filestash.dmg", dest)
+	if len(ids) != 1 {
+		t.Fatalf("单文件应入队 1 个任务, got %d", len(ids))
+	}
+	tasks := a.tq.Tasks()
+	if len(tasks) != 1 || tasks[0].Remote != "Filestash.dmg" || tasks[0].Local != dest {
+		t.Fatalf("任务参数不对: %+v", tasks)
+	}
+}

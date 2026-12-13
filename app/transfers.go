@@ -270,14 +270,31 @@ func isJunkUploadName(name string) bool {
 		name == "Thumbs.db" || name == "desktop.ini"
 }
 
-// downloadTree 递归下载云端目录到 destDir（remote 的目录名不追加，
+// downloadTree 递归下载云端路径到 destDir（remote 的目录名不追加，
 // 调用方决定目标布局；条目相对 remote 的路径作为 destDir 内的相对结构）。
+// remote 是文件时直接按单文件入队（List 对文件路径返回空——PROPFIND
+// 的响应只有自身、被目录语义剔除，此前单文件下载会无声无息不入队）。
 // 返回入队的任务 ID（回迁删除前据此校验下载成败）。
 func (a *App) downloadTree(remote, destDir string) []int {
 	var ids []int
 	items, err := a.fs.List(context.Background(), remote)
 	if err != nil {
+		// 不是目录（或暂时列不了）：Stat 是文件则单文件入队，否则报错
+		if st, serr := a.fs.Stat(context.Background(), remote); serr == nil && st != nil && !st.IsDir {
+			t := a.tq.EnqueueDownloadETag(st.Path, destDir, st.Size, st.ETag)
+			return []int{t.ID}
+		}
 		logf("[下载树] %s 列目录失败: %v", remote, err)
+		return nil
+	}
+	if len(items) == 0 {
+		// List 成功但为空：文件路径（PROPFIND Depth:1 只返回自身被剔除）
+		// 或真空目录——Stat 区分，文件入队，目录无事可做
+		if st, serr := a.fs.Stat(context.Background(), remote); serr == nil && st != nil && !st.IsDir {
+			t := a.tq.EnqueueDownloadETag(st.Path, destDir, st.Size, st.ETag)
+			return []int{t.ID}
+		}
+		logf("[下载树] %s 是空目录，无内容可下载", remote)
 		return nil
 	}
 	// 空间预检：按已列出的单层内容合计（递归子目录各自再查，目录越大越准）
