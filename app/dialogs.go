@@ -275,7 +275,7 @@ func (a *App) dialogs(c *ui.Context) {
 					a.settingsSection(c, "缓存")
 					a.settingsRow(c, "启动时自动校验范围", "下次启动生效。手动重建索引时始终整树拉取。", func() {
 						sel := ui.SelectBase(c, &a.cfg.VerifyMode)
-						label := map[string]string{"three": "根目录起三层", "tree": "整树一次拉取"}
+						label := map[string]string{"three": "根目录起三层", "tree": "整树增量校验"}
 						sel.Trigger.Fill().Padding(6, 10).Radius(6).Background(t.Surface).Border(1, t.Border).
 							Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 							ui.Text(c, label[a.cfg.VerifyMode]).SingleLine()

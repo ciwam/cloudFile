@@ -394,3 +394,34 @@ func TestOpenRange(t *testing.T) {
 		t.Fatalf("Open 内容 = %q", b)
 	}
 }
+
+// TestListSilentEmptyRetries：123 盘限流的表现是"静默空 207"（无 429，
+// 响应成功但 responses 为空，高频请求随机出现）。空结果应退避重试，
+// 重试后拿到数据而非把空列表当真。
+func TestListSilentEmptyRetries(t *testing.T) {
+	tries := 0
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PROPFIND" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		tries++
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(207)
+		if tries <= 2 {
+			io.WriteString(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"></d:multistatus>`) // 空响应
+			return
+		}
+		io.WriteString(w, propfindResp)
+	})
+	items, err := fs.List(context.Background(), "dir")
+	if err != nil {
+		t.Fatalf("List 失败: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("空响应重试后应拿到 1 条, got %d（共尝试 %d 次）", len(items), tries)
+	}
+	if tries != 3 {
+		t.Fatalf("应重试到第 3 次, 实际 %d", tries)
+	}
+}

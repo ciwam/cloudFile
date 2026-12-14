@@ -36,6 +36,7 @@ type FS struct {
 	// long 与 http 同参，但响应头超时放大（infinity PROPFIND 全树扫描
 	// 服务端可能要数分钟才出响应头，普通 30s 必超时）。仅 Walk 用。
 	long *http.Client
+	rl   rateLimiter // 全局请求限速（见 ratelimit.go）
 }
 
 func New(cfg Config) *FS {
@@ -176,6 +177,9 @@ func isNetError(err error) bool {
 }
 
 func (f *FS) doOnceWith(ctx context.Context, client *http.Client, method, path string, depth string, body io.Reader, contentType string) (*http.Response, error) {
+	if err := f.rl.wait(ctx); err != nil {
+		return nil, err
+	}
 	req, err := f.newReq(ctx, method, f.url(path), body)
 	if err != nil {
 		return nil, err

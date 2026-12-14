@@ -596,9 +596,60 @@ func (a *App) startupCloudSync() {
 			})
 		})
 	} else {
-		logf("[索引] 启动整树校验")
-		a.startIndexJob(true) // 整树校验：同一套拉取，只是不先清空
+		logf("[索引] 启动整树增量校验")
+		a.startIncrJob() // 增量：目录 mtime 未变的子树整支跳过，秒级完成
 	}
+}
+
+// startIncrJob 后台增量校验（cache.IncrementalSync）：逐层比对，目录
+// mtime 未变的子树整支跳过。失败回退全量（同 startIndexJob 链路，进度
+// 照常展示）。完成后刷新当前云端目录视图。
+func (a *App) startIncrJob() {
+	if a.idxRunning {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.idxRunning = true
+	a.idxCancel = cancel
+	a.idxNeedStop = false
+	a.idxErr = ""
+	a.idxTotal = 0
+	a.idxDone = 0
+	a.Safego("startIncrJob", func() {
+		defer cancel()
+		lastPosted := -1
+		progress := func(done int) {
+			if done-lastPosted < 200 {
+				return
+			}
+			lastPosted = done
+			a.win.Update(func() { a.idxDone = done })
+		}
+		res, err := a.store.IncrementalSync(ctx, a.fs, ".", progress)
+		a.win.Update(func() {
+			a.idxDone = res.Added
+			a.idxTotal = res.Added
+			if err != nil {
+				// 增量失败（网络/限流）：回退全量，同一 goroutine 继续跑
+				logf("[索引] 增量校验失败，回退全量: %v", err)
+				a.idxRunning = false
+				a.idxCancel = nil
+				go a.startIndexJob(true)
+				return
+			}
+			a.idxNotice = fmt.Sprintf("增量校验完成：扫描 %d 个目录（跳过 %d 个未变化的），更新 %d 项、移除 %d 项，共 %d 项",
+				res.Scanned, res.Skipped, res.Added, res.Removed, res.Total)
+			logf("[索引] 增量校验完成: 扫描 %d 跳过 %d +%d -%d 共 %d",
+				res.Scanned, res.Skipped, res.Added, res.Removed, res.Total)
+			if a.cloud.cwd == "." {
+				entries, _, _ := a.store.List(context.Background(), ".")
+				a.cloud.entries = entries
+			} else {
+				a.refreshPane(a.cloud)
+				a.verifyDirAsync(a.cloud.cwd)
+			}
+		})
+	})
 }
 
 // startIndexJob 后台全量索引（整树一次拉取 + 单事务差量同步）。
