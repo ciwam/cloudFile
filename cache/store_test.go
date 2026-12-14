@@ -322,3 +322,51 @@ func TestSchemaMetaLegacyMigrate(t *testing.T) {
 		t.Fatalf("版本应保留, got %d", v)
 	}
 }
+
+// TestResetForAccount 账号指纹机制：同指纹 no-op；换指纹清空条目/墓碑/
+// 索引状态但保留 cred.* 凭据，下次 LastIndexed 归零走全量。
+func TestResetForAccount(t *testing.T) {
+	s := openT2(t)
+	seed(t, s)
+	ctx := context.Background()
+
+	// 首次记录指纹：清库+写指纹
+	reset, err := s.ResetForAccount(ctx, "fp1")
+	if err != nil || !reset {
+		t.Fatalf("首次应 reset=true, got %v err=%v", reset, err)
+	}
+	if n := len(must(t, s, ".")); n != 0 {
+		t.Fatalf("换账号后条目应清空, got %d", n)
+	}
+	if !s.LastIndexed(ctx).IsZero() {
+		t.Fatal("换账号后 LastIndexed 应归零")
+	}
+	// 凭据行（cred.*）保留
+	if err := s.SetMeta(ctx, "cred.password", "enc"); err != nil {
+		t.Fatal(err)
+	}
+	// 同指纹 no-op：写入新条目后 reset=false 且条目保留
+	if err := s.Put(ctx, vfs.Info{Path: "keep", Name: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	reset, err = s.ResetForAccount(ctx, "fp1")
+	if err != nil || reset {
+		t.Fatalf("同指纹应 no-op, got %v err=%v", reset, err)
+	}
+	if len(must(t, s, ".")) != 1 {
+		t.Fatal("同指纹不应清条目")
+	}
+	// 换指纹：再清空，cred 保留
+	if v, _ := s.GetMeta(ctx, "cred.password"); v != "enc" {
+		t.Fatal("前置：cred 应已写入")
+	}
+	if reset, err := s.ResetForAccount(ctx, "fp2"); err != nil || !reset {
+		t.Fatalf("换指纹应 reset=true, got %v err=%v", reset, err)
+	}
+	if len(must(t, s, ".")) != 0 {
+		t.Fatal("换指纹后条目应清空")
+	}
+	if v, _ := s.GetMeta(ctx, "cred.password"); v != "enc" {
+		t.Fatal("cred.* 凭据应保留")
+	}
+}

@@ -399,6 +399,35 @@ func (s *Store) LastIndexed(ctx context.Context) time.Time {
 
 // ---------- 键值元数据 ----------
 
+// accountKey 账号指纹的存取键。重连换账号/密码后云端可读路径改变，旧
+// 索引全部失效——指纹变化时启动流程据此清缓存重建。
+const accountKey = "account.fingerprint"
+
+// GetAccountFingerprint 读已记录的账号指纹；未记录返回空。
+func (s *Store) GetAccountFingerprint(ctx context.Context) string {
+	v, _ := s.getMeta(ctx, accountKey)
+	return v
+}
+
+// ResetForAccount 账号指纹变化时调用：清空全部索引条目与墓碑、写入新
+// 指纹（cred.* 凭据行在 meta 表，不受影响）。同指纹为 no-op 返回 false。
+func (s *Store) ResetForAccount(ctx context.Context, fingerprint string) (bool, error) {
+	if s.GetAccountFingerprint(ctx) == fingerprint {
+		return false, nil
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM entries; DELETE FROM tombstones;`); err != nil {
+		return false, err
+	}
+	// 索引状态一并清掉：LastIndexed 归零让启动流程判定"需要全量索引"
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM meta WHERE key LIKE 'index%' OR key = 'entry_count'`); err != nil {
+		return false, err
+	}
+	if err := s.setMeta(ctx, accountKey, fingerprint); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // SetMeta 写入键值元数据（索引状态、加密凭据等）。
 func (s *Store) SetMeta(ctx context.Context, key, val string) error {
 	return s.setMeta(ctx, key, val)

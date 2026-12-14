@@ -4,6 +4,8 @@ package app
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"time"
 
@@ -378,6 +380,9 @@ func (a *App) openReconnect() {
 	}
 	a.reconnectServer, a.reconnectUser = c.Server, c.Username
 	a.reconPwd, a.reconnectName = c.Password, c.Name
+	// 设置页与重连弹窗都是 Modal：同时开会让设置页盖住重连弹窗（用户
+	// 看不到），先关设置页
+	a.showMCPSet = false
 	a.showReconnect = true
 }
 
@@ -403,10 +408,24 @@ func (a *App) applyReconnect() {
 	if err := a.creds.Save(server, user, a.reconPwd, name); err != nil {
 		logf("[重连] 凭据保存失败（本次会话仍用新值）: %v", err)
 	}
+	// 账号指纹：不同账号/密码的云端可读路径不同，旧索引对新视角无效。
+	// 指纹变化即清缓存，索引状态归零，启动流程会自动全量重建。
+	if reset, err := a.store.ResetForAccount(context.Background(), a.accountFingerprint(server, user, a.reconPwd)); err != nil {
+		logf("[重连] 缓存重置失败（继续，用旧缓存）: %v", err)
+	} else if reset {
+		logf("[重连] 账号已变化，本地索引已清除，将重新全量索引")
+	}
 	a.fs = fs
 	a.tq.SetFS(fs)
 	a.cloudName = cmp.Or(name, "云端")
 	a.showReconnect = false
 	logf("[重连] 已切换到 %s 账号=%s 显示名=%s", server, user, a.cloudName)
 	a.navigatePane(a.cloud, ".")
+}
+
+// accountFingerprint 账号指纹：服务器+用户名+密码（不同应用密码的可读
+// 路径可能不同）。不存明文，sha256 取前 8 字节 hex。
+func (a *App) accountFingerprint(server, user, password string) string {
+	sum := sha256.Sum256([]byte(server + "|" + user + "|" + password))
+	return hex.EncodeToString(sum[:8])
 }

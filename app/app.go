@@ -550,6 +550,16 @@ func localPath(vpath string) string {
 //     "tree" 整树一次拉取做差量同步。跑完在索引面板留通知。
 func (a *App) startupCloudSync() {
 	ctx := context.Background()
+	// 账号指纹比对：重连换过账号/密码（云端可读路径变化）则旧索引对新
+	// 视角无效——清缓存后走全量重建。密码取凭据库当前值（与重连时算的
+	// 同源）。
+	if c, err := a.creds.Load(); err == nil && c.Server != "" {
+		if reset, err := a.store.ResetForAccount(ctx, a.accountFingerprint(c.Server, c.Username, c.Password)); err != nil {
+			logf("[索引] 账号指纹比对失败: %v", err)
+		} else if reset {
+			logf("[索引] 账号已变化，清除旧索引，启动全量重建")
+		}
+	}
 	// 墓碑清理：超过 1 天的墓碑行删除（PROPFIND 残留窗口分钟级，1 天
 	// 余量充足），防 tombstones 表无限增长。启动清一次 + 长驻每 6 小时。
 	if n, err := a.store.CleanTombstones(ctx, 24*time.Hour); err != nil {
