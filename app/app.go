@@ -845,6 +845,16 @@ func (a *App) view(c *ui.Context) {
 	if c.Shortcut(0, ui.KeyRight) {
 		a.stepDir(1)
 	}
+	// Cmd+M 最小化窗口（隐藏标题栏后系统默认快捷键仍由系统处理，这里
+	// 兜底以防自绘工具栏抢焦点后失效）；Cmd+, 打开设置（macOS 惯例）
+	if c.Shortcut(ui.Super, ui.KeyM) {
+		if a.win != nil {
+			a.win.Minimize()
+		}
+	}
+	if c.Shortcut(ui.Super, ui.KeyComma) {
+		a.openSettings()
+	}
 	a.dialogs(c)
 	a.previewView(c)
 }
