@@ -1039,11 +1039,8 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 				a.searchPane(p)
 			}
 		})
-		// 文件区
-		a.paneFiles(c, p)
-		// 状态行
-		ui.Box(c).FillWidth().Height(1).Background(t.Border)
-		ui.Row(c).Padding(6, 12).Gap(12).Shrink(0).Children(func() {
+		// 路径与项目数行（搜索框下，文件区上）
+		ui.Row(c).Padding(2, 12).Gap(6).Shrink(0).AlignItems(ui.Center).Children(func() {
 			dir := p.cwd
 			if dir == "." {
 				dir = "根目录"
@@ -1058,7 +1055,6 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 				ui.Icon(c, icons.X).Size(12, 12).TextColor(t.Danger)
 				ui.Text(c, p.loadErr).TextColor(t.Danger).SingleLine()
 			} else if p.stale {
-				ui.Icon(c, icons.X).Size(12, 12).TextColor(t.TextMuted)
 				ui.Textf(c, "%d 项 · 未同步（校验失败，显示缓存）", len(p.entries)).TextColor(t.TextMuted)
 			} else if p.query != "" {
 				ui.Textf(c, "搜索 %q · %d 项", p.query, len(p.results)).TextColor(t.TextMuted)
@@ -1066,6 +1062,8 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 				ui.Textf(c, "%d 项", len(p.entries)).TextColor(t.TextMuted)
 			}
 		})
+		// 文件区
+		a.paneFiles(c, p)
 	})
 }
 
