@@ -1220,6 +1220,7 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 		return name
 	}
 	openRow := -1
+	rowClicked := false
 	table := ui.Table(c, state, cols, n, func(row, col int) {
 		e := entries[row]
 		// 双击在行上直接触发打开（不依赖选中状态，避免双击先选中、
@@ -1251,6 +1252,9 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 			}
 		})
 		a.rowContextMenu(c, cell, p, e)
+		if cell.RowClicked() {
+			rowClicked = true
+		}
 		if p.side == "cloud" && !e.IsDir {
 			// 云端文件行可拖出到 Finder：Lazy 表示式在手势开始后才取内容
 			//（小文件直接下载字节；大文件拖不动，提示走右键下载）
@@ -1260,6 +1264,12 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 			openRow = row
 		}
 	}).Grow(1).Fill().MinHeight(0)
+	if rowClicked {
+		// 鼠标点击行：把键盘焦点移到本栏表格——上下键动的是焦点所在的
+		// 表格，点击不转移焦点的话，之前聚焦在另一栏时按方向键会移动另
+		// 一栏的灰色选中（偶现"点了云端、本地在动"的根源）
+		table.Focus()
+	}
 	// 键盘导航态下检测鼠标移动：PointerPosition 要求元素追踪指针，鼠标
 	// 在表上移动会重建视图——读到位置变了就退出键盘态，恢复悬浮高亮。
 	// lastMouseX 为 NaN 表示还没有基准位置：第一次只记录不退出（键盘操
