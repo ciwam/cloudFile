@@ -552,7 +552,7 @@ func (f *FS) walkShallow(ctx context.Context, root string, fn func(vfs.Info) err
 		list, err := f.List(ctx, path)
 		if err != nil {
 			select {
-			case errCh <- err:
+			case errCh <- fmt.Errorf("walk %q: %w", path, err):
 			default:
 			}
 			return
