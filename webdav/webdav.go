@@ -255,12 +255,36 @@ func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([
 }
 
 // propfindWith 用指定 client 发 PROPFIND（Walk 的 infinity 用长超时 client）。
+// 123 盘限流的表现是"静默空 207"（无 429，响应成功但 responses 为空，
+// 高频请求下实测随机出现）：空结果退避重试，最多 5 次（1s/2s/4s/8s）——
+// 真空目录重试幂等无害；限流窗口可长于 3s，重试不足会把子树整支丢掉
+//（实测 2 次重试 65515 条 vs 71789 条，差 9%）。
 func (f *FS) propfindWith(ctx context.Context, client *http.Client, path, depth string, keepSelf bool) ([]vfs.Info, error) {
 	body := `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/><d:getetag/></d:prop></d:propfind>`
-	resp, err := f.doWith(ctx, client, "PROPFIND", path, depth, strings.NewReader(body), "application/xml")
-	if err != nil {
-		return nil, err
+	for attempt := 0; ; attempt++ {
+		resp, err := f.doWith(ctx, client, "PROPFIND", path, depth, strings.NewReader(body), "application/xml")
+		if err != nil {
+			return nil, err
+		}
+		out, parseErr := f.parsePropfind(ctx, resp, path, depth, keepSelf)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if len(out) > 0 || attempt >= 4 || keepSelf {
+			// keepSelf（Depth:0 自身查询）不受限流空响应影响，不重试
+			return out, nil
+		}
+		// 空结果：可能是限流静默空 207，指数退避后重试（1s/2s/4s/8s）
+		select {
+		case <-time.After(time.Duration(1<<attempt) * time.Second):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
+}
+
+// parsePropfind 解析 multistatus body 为条目列表（propfindWith 的解析半步）。
+func (f *FS) parsePropfind(ctx context.Context, resp *http.Response, path, depth string, keepSelf bool) ([]vfs.Info, error) {
 	defer resp.Body.Close()
 	var ms struct {
 		Responses []struct {
@@ -460,6 +484,14 @@ func (f *FS) Walk(ctx context.Context, root string, fn func(vfs.Info) error) err
 	// 响应头可能要数分钟）；keepSelf=false 剔除 root 自身——Walk 语义是
 	// root 之下的条目。
 	items, err := f.propfindWith(ctx, f.long, root, "infinity", false)
+	if err == nil && len(items) == 0 {
+		// 空结果可信度校验：Depth:1 列根有内容而 infinity 返回空，说明
+		// 服务端对超大树悄悄回了空 207（实测 123 盘大树扫描扛不住时的
+		// 行为），静默采信会把整棵树当空删光缓存——回退逐层。
+		if probe, perr := f.List(ctx, root); perr == nil && len(probe) > 0 {
+			return f.walkShallow(ctx, root, fn)
+		}
+	}
 	if err != nil {
 		if !walkFallbackErr(err) {
 			return err
@@ -475,14 +507,17 @@ func (f *FS) Walk(ctx context.Context, root string, fn func(vfs.Info) error) err
 	return nil
 }
 
+// WalkConcurrency 逐层遍历的并发 List 数。网络 IO 密集，并发主要在等
+// 123 盘响应；过大易触发限流（429 退避会拖慢整体），默认 16。
+var WalkConcurrency = 16
+
 // walkShallow 并发逐层遍历：串行对几十万目录要几十万次串行往返，太慢。
-// 每个目录一个 goroutine，semaphore 限 8 路并发；子目录由拉取方直接递归
-// 建任务（pending 计数归零即全树完成）。所有条目经 channel 送回主
-// goroutine 由 fn 串行消费——回调语义与串行版一致，上层无需加锁。123 盘
-// 限流由 do() 的 429 退避重试兜底。
+// 每个目录一个 goroutine，semaphore 限 WalkConcurrency 路并发；子目录由
+// 拉取方直接递归建任务。所有条目经 channel 送回主 goroutine 由 fn 串行
+// 消费——回调语义与串行版一致，上层无需加锁。123 盘限流由 do() 的 429
+// 退避重试兜底。
 func (f *FS) walkShallow(ctx context.Context, root string, fn func(vfs.Info) error) error {
-	const concurrency = 8
-	sem := make(chan struct{}, concurrency)
+	sem := make(chan struct{}, WalkConcurrency)
 	items := make(chan vfs.Info, 256)
 	errCh := make(chan error, 1) // 首个 List 错误
 
