@@ -1040,7 +1040,7 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 			}
 		})
 		// 路径与项目数行（搜索框下，文件区上）
-		ui.Row(c).Padding(2, 12).Gap(6).Shrink(0).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Padding(4, 12, 8, 12).Gap(6).Shrink(0).AlignItems(ui.Center).Children(func() {
 			dir := p.cwd
 			if dir == "." {
 				dir = "根目录"
