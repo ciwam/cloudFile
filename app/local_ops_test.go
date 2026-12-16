@@ -94,3 +94,55 @@ func TestNewPanesNoSelection(t *testing.T) {
 			a.local.selected, a.cloud.selected)
 	}
 }
+
+// TestBlankClickClearsSelection 回归：点击表格空白区（最后一行下方）
+// 应取消该栏全部选中（Finder 习惯）——此前空白点击不做事，残留的
+// 选中背景一直在。
+func TestBlankClickClearsSelection(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := cache.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{fs: nil, store: store, tq: transfer.NewQueue(), panelHeight: 190} // 本地栏走 os.ReadDir，不经 fs
+	cwd := strings.TrimPrefix(root, "/")
+	a.local = &pane{side: "local", cwd: cwd, selected: -1}
+	a.cloud = &pane{side: "cloud", cwd: ".", selected: -1}
+
+	tt := ui.NewTester(a.view, 1280, 720)
+	// 本地栏条目直接同步填入：refreshPane 的回填走 win.Update（测试无
+	// window，Safego 里的 panic 被 recover 吞掉），headless 只能绕开。
+	entries, err := a.loadLocal(a.local.cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.local.entries = entries
+	a.local.loading = false
+	tt.Frame()
+
+	// 选中一行（模拟点击 b.txt）
+	if err := tt.Click("b.txt"); err != nil {
+		t.Fatalf("点击 b.txt: %v; 可见文本: %v", err, tt.Texts())
+	}
+	tt.Frame()
+	if a.local.selected < 0 {
+		t.Fatalf("点击行后应有选中, selected=%d", a.local.selected)
+	}
+
+	// 点击表格空白处：窗口底部（表格 Grow 占满整栏，最后只有两行，
+	// 底部大片空白）。坐标取窗口内表格区域的下方空白。
+	tt.ClickAt(300, 640)
+	tt.Frame()
+
+	if a.local.selected != -1 {
+		t.Fatalf("空白点击应取消选中, selected=%d", a.local.selected)
+	}
+	if a.local.chosen.Len() != 0 {
+		t.Fatalf("空白点击应清空多选, chosen=%d", a.local.chosen.Len())
+	}
+}

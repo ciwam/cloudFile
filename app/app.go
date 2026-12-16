@@ -1362,6 +1362,19 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 	if table.Submitted() {
 		openRow = sel
 	}
+	// 点击表格空白处（行区域之外——行元素只占各行自己的边界，空白点击
+	// 的按下落在表格本体上，行不接收，故本体的 Clicked 为真）：取消全部
+	// 选中，Finder 习惯。行上的点击不会到这里（点击归属最内层元素）。
+	if table.Clicked() {
+		p.selected, p.selPath = -1, ""
+		*selPtr = -1
+		sel = -1
+		p.chosen.Clear()
+		if p.tableState != nil {
+			p.tableState.Choose(-1)
+		}
+		a.lastPane = p.side
+	}
 	if sel != p.selected {
 		p.selected = sel
 		a.lastPane = p.side
