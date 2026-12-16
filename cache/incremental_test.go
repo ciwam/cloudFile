@@ -217,9 +217,10 @@ func dumpCache(t *testing.T, s *Store) []string {
 }
 
 // 建标准测试树：
-//   a/        (dir, f1.txt)
-//   b/        (dir)
-//   b/c/      (dir, deep.txt)
+//
+//	a/        (dir, f1.txt)
+//	b/        (dir)
+//	b/c/      (dir, deep.txt)
 func seedTree(f *fakeFS, t0 time.Time) {
 	f.put("a", 0, true, t0)
 	f.put("b", 0, true, t0)
@@ -449,4 +450,59 @@ func TestIncrementalCacheAhead(t *testing.T) {
 	if getEntry(t, s, "ghost.txt") != nil {
 		t.Fatal("ghost.txt 应已删除")
 	}
+}
+
+// TestIncrementalAfterInterrupt 中断态缓存（indexing=1、indexed_at 已有）
+// 走增量修补：entries 表是上次成功索引的完整快照（SyncAll 单事务，中断
+// 即未提交），增量逐层比对云端可直接补差，不应要求全量重建。
+func TestIncrementalAfterInterrupt(t *testing.T) {
+	f := newFakeFS()
+	t0 := time.Unix(1000, 0)
+	seedTree(f, t0)
+	s := openT(t)
+	ctx := context.Background()
+
+	// 上一次成功索引：完整快照 + FinishIndexing
+	var all []vfs.Info
+	if err := f.Walk(ctx, ".", func(i vfs.Info) error { all = append(all, i); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncAll(ctx, all, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishIndexing(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 中断：某次索引开始后程序退出（只留下 indexing=1）
+	if err := s.StartIndexing(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !s.IndexInterrupted(ctx) {
+		t.Fatal("应处于中断态")
+	}
+
+	// 云端在中断期间新增一个文件（根层）
+	f.put("a/new-after-crash.txt", 42, false, time.Unix(2000, 0))
+
+	// 启动决策：LastIndexed 非零（有完整快照）→ 走增量，而非全量。
+	// 这里直接验证增量修补的正确性：补齐差异 + 清中断标志。
+	res, err := s.IncrementalSync(ctx, f, ".", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.FullSync {
+		t.Fatal("增量不应回退全量")
+	}
+	// 新文件 + 其父目录 a（云端 mtime 变化触发的条目刷新）
+	if res.Added != 2 {
+		t.Fatalf("应更新 2 项（新文件 + 父目录 mtime）, got %+v", res)
+	}
+	if s.IndexInterrupted(ctx) {
+		t.Fatal("增量完成后中断标志应已清除")
+	}
+	if s.LastIndexed(ctx).IsZero() {
+		t.Fatal("增量完成后应有完成时间")
+	}
+	assertPaths(t, dumpCache(t, s), append(pathsOf(all), "a/new-after-crash.txt"))
 }

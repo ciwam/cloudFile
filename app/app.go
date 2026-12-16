@@ -227,11 +227,11 @@ func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName stri
 	}
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:        "cloudFile",
-			Width:        1280,
-			Height:       720,
+			Title:         "cloudFile",
+			Width:         1280,
+			Height:        720,
 			TitleBarStyle: mygo.TitleBarHiddenInset, // 隐藏系统标题栏，红绿灯叠在自绘工具栏上
-			Content:      ui.View(a.view),
+			Content:       ui.View(a.view),
 		})
 		a.refreshPane(a.local)
 		a.refreshPane(a.cloud)
@@ -577,10 +577,17 @@ func (a *App) startupCloudSync() {
 			}
 		}
 	})
-	if a.store.LastIndexed(ctx).IsZero() || a.store.IndexInterrupted(ctx) {
-		logf("[索引] 缓存为空或上次中断，启动全量索引")
+	// 从未成功索引过（LastIndexed 为零）：缓存无完整快照，必须全量。
+	// 上次索引中断（indexing 标志残留）：entries 表仍是上次成功索引的
+	// 完整快照——全量索引的 SyncAll 是单事务，中断即未提交——增量校验
+	// 逐层比对云端可直接修补，不必清掉重建。增量失败再回退全量。
+	if a.store.LastIndexed(ctx).IsZero() {
+		logf("[索引] 缓存为空，启动全量索引")
 		a.startIndexJob(false)
 		return
+	}
+	if a.store.IndexInterrupted(ctx) {
+		logf("[索引] 上次索引中断，缓存仍是上次完整快照，走增量校验修补")
 	}
 	if a.cfg.VerifyThree() {
 		a.Safego("startupVerifyThree", func() {
