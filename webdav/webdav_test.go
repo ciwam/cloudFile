@@ -425,3 +425,58 @@ func TestListSilentEmptyRetries(t *testing.T) {
 		t.Fatalf("应重试到第 3 次, 实际 %d", tries)
 	}
 }
+
+// TestWalkInfinityTruncatedFallsBack：infinity 返回"非空但截断"的结果
+// （抽样复核发现某深层目录里有的条目不在 infinity 结果里）时回退逐层，
+// 完整遍历。实测 123 盘限流会静默截断 infinity 响应，同一网盘连续三次
+// 重建得 34/43/71 项，每次不同。
+func TestWalkInfinityTruncatedFallsBack(t *testing.T) {
+	// 云端真实树：dir/（含子目录 sub/ 与 sub/hidden.txt），infinity 结果
+	// 故意漏掉 sub/hidden.txt —— 抽样复核应发现缺失。
+	infinityMissing := `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/webdav/dir/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+<d:response><d:href>/webdav/dir/a.txt</d:href><d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength><d:resourcetype/><d:getetag>"e1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+<d:response><d:href>/webdav/dir/sub/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`
+	shallowDir := `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/webdav/dir/sub/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+<d:response><d:href>/webdav/dir/a.txt</d:href><d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength><d:resourcetype/><d:getetag>"e1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`
+	shallowSub := `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/webdav/dir/sub/hidden.txt</d:href><d:propstat><d:prop><d:getcontentlength>5</d:getcontentlength><d:resourcetype/><d:getetag>"e2"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`
+
+	var seenHidden bool
+	fs := testFS(t, func(w http.ResponseWriter, r *http.Request) {
+		depth := r.Header.Get("Depth")
+		w.Header().Set("Content-Type", "application/xml")
+		switch {
+		case depth == "infinity":
+			w.WriteHeader(207)
+			io.WriteString(w, infinityMissing)
+		case r.Method == "PROPFIND" && r.URL.Path == "/webdav/dir" && depth == "1":
+			w.WriteHeader(207)
+			io.WriteString(w, shallowDir)
+		case r.Method == "PROPFIND" && r.URL.Path == "/webdav/dir/sub" && depth == "1":
+			w.WriteHeader(207)
+			io.WriteString(w, shallowSub)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	err := fs.Walk(context.Background(), "dir", func(i vfs.Info) error {
+		if i.Path == "dir/sub/hidden.txt" {
+			seenHidden = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !seenHidden {
+		t.Fatal("抽样复核应发现 infinity 截断并回退逐层，遍历到 hidden.txt")
+	}
+}

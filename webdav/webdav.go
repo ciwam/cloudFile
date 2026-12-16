@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -262,7 +263,7 @@ func (f *FS) propfind(ctx context.Context, path, depth string, keepSelf bool) ([
 // 123 盘限流的表现是"静默空 207"（无 429，响应成功但 responses 为空，
 // 高频请求下实测随机出现）：空结果退避重试，最多 5 次（1s/2s/4s/8s）——
 // 真空目录重试幂等无害；限流窗口可长于 3s，重试不足会把子树整支丢掉
-//（实测 2 次重试 65515 条 vs 71789 条，差 9%）。
+// （实测 2 次重试 65515 条 vs 71789 条，差 9%）。
 func (f *FS) propfindWith(ctx context.Context, client *http.Client, path, depth string, keepSelf bool) ([]vfs.Info, error) {
 	body := `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/><d:getetag/></d:prop></d:propfind>`
 	for attempt := 0; ; attempt++ {
@@ -496,6 +497,16 @@ func (f *FS) Walk(ctx context.Context, root string, fn func(vfs.Info) error) err
 			return f.walkShallow(ctx, root, fn)
 		}
 	}
+	if err == nil && len(items) > 0 {
+		// 非空但可能不完整：限流也会让 infinity 响应**部分截断**（实测
+		// 同一网盘连续重建索引得 34/43/71/72 项，每次不同），静默采信会
+		// 漏掉整支子树。抽样复核：取结果里 path 最深的几个目录，Depth:1
+		// 列它们，出现"目录里有而 infinity 结果里没有"的条目即判定截断，
+		// 回退逐层（慢但完整）。
+		if f.infinityTruncated(ctx, root, items) {
+			return f.walkShallow(ctx, root, fn)
+		}
+	}
 	if err != nil {
 		if !walkFallbackErr(err) {
 			return err
@@ -509,6 +520,44 @@ func (f *FS) Walk(ctx context.Context, root string, fn func(vfs.Info) error) err
 		}
 	}
 	return nil
+}
+
+// infinityTruncated 抽样复核 infinity 全树结果是否被服务端截断：取条目
+// 里路径最深的 sample 个目录，Depth:1 列出，比对返回的子项是否都在
+// items 里。任何一个缺失即判定截断。
+func (f *FS) infinityTruncated(ctx context.Context, root string, items []vfs.Info) bool {
+	// 目录 → 是否在结果里
+	have := make(map[string]bool, len(items))
+	var dirs []vfs.Info
+	for _, it := range items {
+		have[it.Path] = true
+		if it.IsDir {
+			dirs = append(dirs, it)
+		}
+	}
+	if len(dirs) == 0 {
+		return false // 没有目录可抽查
+	}
+	// 按路径深度降序取最深的几支（截断倾向丢尾部/深层）
+	sort.Slice(dirs, func(i, j int) bool {
+		return strings.Count(dirs[i].Path, "/") > strings.Count(dirs[j].Path, "/")
+	})
+	const sample = 3
+	if len(dirs) > sample {
+		dirs = dirs[:sample]
+	}
+	for _, d := range dirs {
+		children, err := f.List(ctx, d.Path)
+		if err != nil {
+			return true // 复核请求失败：宁可回退也不采信可能截断的结果
+		}
+		for _, c := range children {
+			if !have[c.Path] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // WalkConcurrency 逐层遍历的并发 List 数。网络 IO 密集，并发主要在等
