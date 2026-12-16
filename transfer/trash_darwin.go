@@ -1,3 +1,5 @@
+//go:build darwin
+
 package transfer
 
 import (
@@ -10,7 +12,7 @@ import (
 
 // trashDarwin 把文件移入用户废纸篓。优先直接 rename（快、无 Finder 依赖），
 // 跨卷或同名冲突时回退 osascript 让 Finder 处理。
-func trashDarwin(path string) error {
+func trash(path string) error {
 	if err := renameToTrash(path); err == nil {
 		return nil
 	}

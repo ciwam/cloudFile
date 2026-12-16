@@ -2,11 +2,12 @@
 # cloudFile 构建脚本
 #
 # 用法（在仓库根目录执行，或任意位置）:
-#   deploy/build.sh pack     构建打包（.app + .dmg），清理缓存，只保留 dmg 成品
+#   deploy/build.sh pack     构建打包（macOS .app/.dmg + Windows exe），清理缓存，成品留 dist/
 #   deploy/build.sh run      构建运行（开发模式，直接打开窗口方便测试），退出后清理
 #   deploy/build.sh clean    仅清理缓存与产物
 #
-# 两种模式都在构建前清理 Go 构建缓存，构建/运行后清理产物，只留 dmg（pack）。
+# pack 默认构建 darwin/arm64 + windows/amd64；NSIS 未装时 Windows 只出
+# 绿色版 exe，不出安装器（自动跳过）。
 
 set -euo pipefail
 cd "$(dirname "$0")/.."   # 项目根（脚本在 deploy/ 下）
@@ -25,7 +26,7 @@ trap cleanup INT TERM
 
 APP_NAME="cloudFile"
 BUILD_DIR="build"
-KEEP_DIR="dist"   # 成品 dmg 保留处（在 build 外，不被清理）
+KEEP_DIR="dist"   # 成品保留处（在 build 外，不被清理）
 
 clean_go_cache() {
   echo "==> 清理 Go 构建缓存"
@@ -33,9 +34,16 @@ clean_go_cache() {
 }
 
 clean_packaging() {
-  echo "==> 清理打包产物（保留 dmg 到 ${KEEP_DIR}/）"
+  echo "==> 清理打包产物（保留成品到 ${KEEP_DIR}/）"
   mkdir -p "$KEEP_DIR"
-  find "$BUILD_DIR" -name "*.dmg" -maxdepth 3 -exec mv -f {} "$KEEP_DIR"/ \; 2>/dev/null || true
+  # macOS：dmg 是分发形态
+  find "$BUILD_DIR" -name "*.dmg" -maxdepth 4 -exec mv -f {} "$KEEP_DIR"/ \; 2>/dev/null || true
+  # Windows：安装器 exe 与绿色版 exe 目录（zip 起来便于分发）
+  find "$BUILD_DIR" -name "*-setup-*.exe" -maxdepth 4 -exec mv -f {} "$KEEP_DIR"/ \; 2>/dev/null || true
+  for windir in "$BUILD_DIR"/windows-amd64*/; do
+    [[ -d "$windir" ]] || continue
+    (cd "$(dirname "$windir")" && zip -qr "$OLDPWD/${KEEP_DIR}/${APP_NAME}-windows-amd64.zip" "$(basename "$windir")")
+  done
   rm -rf "$BUILD_DIR"
 }
 
@@ -43,12 +51,13 @@ do_pack() {
   echo "==> 构建打包开始"
   clean_go_cache
 
-  echo "==> mygo build（.app + .dmg）"
-  go tool mygo build -skip-notarize -sign -
+  echo "==> mygo build（macOS .app/.dmg + Windows exe）"
+  go tool mygo build -skip-notarize -sign - \
+    -platform darwin/arm64,windows/amd64
 
   clean_packaging
-  echo "==> 完成。dmg 成品在 ${KEEP_DIR}/:"
-  ls -lh "$KEEP_DIR" | grep dmg || echo "  （无 dmg）"
+  echo "==> 完成。成品在 ${KEEP_DIR}/:"
+  ls -lh "$KEEP_DIR" | grep -vE "^total|^d" || echo "  （无成品）"
 }
 
 do_run() {

@@ -917,14 +917,13 @@ func (q *Queue) retryable(t *Task) bool {
 	return t.State == StateFailed || t.State == StateInterrupted
 }
 
-// trashLocal 删除本地文件进废纸篓（macOS）；失败时退回直接删除由调用方决定，这里只尝试废纸篓。
-// TrashLocal 把本地文件/目录移入废纸篓（macOS）。
+// TrashLocal 把本地文件/目录移入废纸篓（macOS 废纸篓 / Windows 回收站）。
 func TrashLocal(path string) error {
-	return trashDarwin(path)
+	return trash(path)
 }
 
 func trashLocal(path string) error {
-	return trashDarwin(path)
+	return trash(path)
 }
 
 type progressReader struct {
