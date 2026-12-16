@@ -82,3 +82,15 @@ func TestLocalNewDirDialog(t *testing.T) {
 	}
 	t.Fatal("新目录未创建")
 }
+
+// TestNewPanesNoSelection 回归：pane 初始 selected 必须是 -1（无选中）。
+// 曾是零值 0——"未选中"与"选中第 0 行"混淆，云端栏首行（dev）在用户
+// 未点击任何文件时也带蓝色选中背景（空格预览的键盘切换又把它写进
+// 多选集合，关闭预览后残留）。
+func TestNewPanesNoSelection(t *testing.T) {
+	a := New(nil, nil) // New 只装配字段，不触碰 fs
+	if a.local.selected != -1 || a.cloud.selected != -1 {
+		t.Fatalf("初始 selected 应为 -1（无选中），local=%d cloud=%d",
+			a.local.selected, a.cloud.selected)
+	}
+}

@@ -148,8 +148,8 @@ const logMaxLines = 500
 
 func New(fs vfs.FS, store *cache.Store) *App {
 	a := &App{fs: fs, store: store, tq: transfer.NewQueue(), panelHeight: 190}
-	a.local = &pane{side: "local", cwd: strings.TrimPrefix(mustHome(), "/")}
-	a.cloud = &pane{side: "cloud", cwd: "."}
+	a.local = &pane{side: "local", cwd: strings.TrimPrefix(mustHome(), "/"), selected: -1}
+	a.cloud = &pane{side: "cloud", cwd: ".", selected: -1}
 	return a
 }
 
