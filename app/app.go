@@ -1091,8 +1091,11 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 		// 云端操作全部在右键菜单中（行右键/空白右键），不再放按钮行
 		// 搜索
 		ui.Row(c).Padding(0, 12).Gap(6).Children(func() {
-			ui.SearchField(c, &p.query).Placeholder(searchPlaceholder(p.side)).Grow(1)
-			if p.query != "" && !p.searching {
+			// 边沿触发：Changed 只在用户输入/清除关键词的那一帧为真。
+			// 曾写成 "query != "" && !searching" 的持续条件——搜索完成
+			// （searching 复位）后每帧都重新触发同一 query，无限重搜刷日志。
+			// 搜索期间用户又改关键词的重搜由 searchPane 内部的过期检查负责。
+			if ui.SearchField(c, &p.query).Placeholder(searchPlaceholder(p.side)).Grow(1).Changed() {
 				p.searching = true
 				a.searchPane(p)
 			}
