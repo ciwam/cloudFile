@@ -45,6 +45,25 @@ func (a *App) dialogs(c *ui.Context) {
 		}
 		a.dialogActions(c, "创建", a.createDir, func() { a.newDir = false })
 	})
+	// 更新包下载完成：现在安装（退出并覆盖）还是稍后手动点
+	ui.Modal(c, &a.confirmUpdateInstall, func() {
+		t := c.Theme()
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(0, 0, 10, 0).Children(func() {
+			ui.Icon(c, icons.Cloud).Size(18, 18).TextColor(t.Accent)
+			ui.Textf(c, "新版本 %s 已下载", a.upd.newVer).Bold().FontSize(15).Grow(1)
+		})
+		ui.Text(c, "是否立即安装？应用将退出并完成覆盖，然后自动重新打开。").
+			TextColor(t.TextMuted).Wrap()
+		ui.Row(c).Gap(8).Justify(ui.End).Padding(10, 0, 0, 0).Children(func() {
+			if ui.Button(c, "稍后再说").Clicked() {
+				a.confirmUpdateInstall = false
+			}
+			if ui.PrimaryButton(c, "现在安装").Clicked() {
+				a.confirmUpdateInstall = false
+				a.installDownloaded()
+			}
+		})
+	})
 	// 重命名（本地/云端共用；标题避开按钮文字，headless 测试按文本点击才不歧义）
 	ui.Modal(c, &a.renameMode, func() {
 		a.dialogTitle(c, "重命名项目")
@@ -353,15 +372,33 @@ func (a *App) dialogs(c *ui.Context) {
 	})
 }
 
-// updateControls 软件更新行的右侧控件：按检查/发现新版状态切换显示。
-// 引导式更新：发现新版给"前往下载"（浏览器打开 Release 页，下载 dmg/zip
-// 手动安装），不做应用内自动安装。
+// updateControls 软件更新行的右侧控件：按检查/下载/待安装状态切换显示。
+// 发现新版 → "下载更新"后台下载（带进度）→ 完成弹窗问"现在安装/稍后"；
+// 稍后的可随时点"安装更新"继续。
 func (a *App) updateControls(c *ui.Context) {
 	t := c.Theme()
 	switch {
+	case a.upd.installing:
+		ui.Spinner(c)
+		ui.Text(c, "正在安装…").TextColor(t.TextMuted)
+	case a.upd.downloaded != "":
+		ui.Textf(c, "新版本 %s 已就绪", a.upd.newVer).TextColor(t.Success)
+		if ui.PrimaryButton(c.Key("update-install"), "安装更新").Clicked() {
+			a.confirmUpdateInstall = true
+		}
+	case a.upd.downloading:
+		if a.upd.progress > 0 {
+			ui.Textf(c, "下载中 %.0f%%", a.upd.progress*100).TextColor(t.TextMuted)
+		} else {
+			ui.Text(c, "连接中…").TextColor(t.TextMuted)
+		}
 	case a.upd.newVer != "":
 		ui.Textf(c, "新版本 %s", a.upd.newVer).TextColor(t.Accent)
-		if ui.PrimaryButton(c.Key("update-download"), "前往下载").Clicked() {
+		if ui.PrimaryButton(c.Key("update-download"), "下载更新").Clicked() {
+			a.upd.err = ""
+			a.startDownload()
+		}
+		if ui.Button(c.Key("update-page"), "打开下载页").Clicked() {
 			a.openReleasePage()
 		}
 	case a.upd.checking:
@@ -371,6 +408,7 @@ func (a *App) updateControls(c *ui.Context) {
 			a.upd.checking = true
 			a.upd.err = ""
 			a.upd.newVer = ""
+			a.upd.downloaded = ""
 			a.checkForUpdate()
 		}
 	}

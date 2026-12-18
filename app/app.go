@@ -140,8 +140,9 @@ type App struct {
 
 	panelHeight float32 // 底部面板高度（SplitVertical 分隔条可拖动）
 
-	// 更新检查（设置页"检查更新"行 + 启动后台检查）
-	upd updateState
+	// 更新检查与下载（设置页"检查更新"行 + 启动后台检查）
+	upd                  updateState
+	confirmUpdateInstall bool // 更新包下载完成：现在安装/稍后确认框
 
 	mu sync.Mutex
 }

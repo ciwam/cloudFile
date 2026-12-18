@@ -202,10 +202,10 @@ PYEOF
   echo "  Release id=$rel_id"
 
   echo "==> 上传产物"
-  # Release 资产只留人工下载安装包：macOS dmg + Windows 绿色版 zip。
-  # 应用内更新是引导式（打开 Release 页让用户下载），tar.gz 更新档与
-  # 清单不进 Release，但 tar.gz 仍留在 dist/（如需恢复自动更新可用）。
-  for f in "$KEEP_DIR"/cloudfile-*.dmg "$KEEP_DIR"/cloudFile-windows-amd64.zip; do
+  # Release 资产：安装包（dmg/zip，应用内自动更新下载用）+ SHA256SUMS
+  # （下载后校验）。tar.gz 更新档与 update-*.json 清单不进 Release，
+  # tar.gz 仍留在 dist/（如需恢复 mygo 自动更新可用）。
+  for f in "$KEEP_DIR"/cloudfile-*.dmg "$KEEP_DIR"/cloudFile-windows-amd64.zip "$KEEP_DIR"/SHA256SUMS; do
     [[ -f "$f" ]] || continue
     local name
     name=$(basename "$f")
