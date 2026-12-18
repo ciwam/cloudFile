@@ -140,6 +140,9 @@ type App struct {
 
 	panelHeight float32 // 底部面板高度（SplitVertical 分隔条可拖动）
 
+	// 更新检查（设置页"检查更新"行 + 启动后台检查）
+	upd updateState
+
 	mu sync.Mutex
 }
 
@@ -247,6 +250,15 @@ func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName stri
 		// 首次使用（无凭据）：自动打开配置弹窗
 		if needSetup {
 			a.openReconnect()
+		}
+		// 启动 8 秒后后台检查更新（打包版才有；dev 无签名更新，检查必报
+		// 错）。结果只记状态，不弹窗打扰——设置页查看与手动检查。
+		if mygo.Updater.Enabled() {
+			a.Safego("startupUpdateCheck", func() {
+				time.Sleep(8 * time.Second)
+				a.win.Update(func() { a.upd.checking = true })
+				a.checkForUpdate()
+			})
 		}
 	})
 	// 传输中退出确认：拦下第一次退出请求，弹确认框（confirmQuit），用户

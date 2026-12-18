@@ -268,6 +268,10 @@ func (a *App) dialogs(c *ui.Context) {
 							a.openReconnect()
 						}
 					})
+					a.settingsSection(c, "通用")
+					a.settingsRow(c, "软件更新", "当前版本 "+versionLabel()+"。有新版时下载安装（国内加速镜像，校验签名后替换），重启应用生效。", func() {
+						a.updateControls(c)
+					})
 					a.settingsSection(c, "文件")
 					a.settingsRow(c, "启动时打开的本地目录", "留空打开主目录。下次启动生效，保存后立即切换。", func() {
 						ui.TextInput(c, &a.startDirText).Grow(1).Shrink(1).Placeholder(mustHome())
@@ -347,6 +351,42 @@ func (a *App) dialogs(c *ui.Context) {
 			})
 		})
 	})
+}
+
+// updateControls 软件更新行的右侧控件：按检查/安装状态切换显示。
+func (a *App) updateControls(c *ui.Context) {
+	t := c.Theme()
+	switch {
+	case a.upd.done:
+		ui.Text(c, "已安装，重启生效").TextColor(t.Success)
+		if ui.Button(c.Key("update-relaunch"), "重启应用").Clicked() {
+			mygo.App.Relaunch()
+		}
+	case a.upd.installing:
+		if a.upd.progress >= 0 {
+			ui.Textf(c, "下载中 %.0f%%", a.upd.progress*100).TextColor(t.TextMuted)
+		} else {
+			ui.Spinner(c)
+		}
+	case a.upd.available != nil:
+		ui.Textf(c, "新版本 %s", a.upd.available.Version).TextColor(t.Accent)
+		if ui.PrimaryButton(c.Key("update-install"), "下载并安装").Clicked() {
+			a.upd.installing = true
+			a.upd.err = ""
+			a.installUpdate()
+		}
+	case a.upd.checking:
+		ui.Spinner(c)
+	default:
+		if ui.Button(c.Key("update-check"), "检查更新").Clicked() {
+			a.upd.checking = true
+			a.upd.err = ""
+			a.checkForUpdate()
+		}
+	}
+	if a.upd.err != "" {
+		ui.Text(c, a.upd.err).FontSize(11).TextColor(t.Danger).Wrap().Shrink(1)
+	}
 }
 
 // settingsSection 设置对话框的分区标题：小号加粗 + 下分隔线。

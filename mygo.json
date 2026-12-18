@@ -3,6 +3,13 @@
   "identifier": "com.wangs.cloudfile",
   "main": "./cmd/cloudfile",
   "out": "build",
+  "version": "0.1.0",
+  "updates": {
+    "publicKey": "68OQ+NFpk0eUcKw8Gt+A+MBbFwn68KkoJR9r89MTWqE=",
+    "github": "ciwam/cloudFile",
+    "tagPrefix": "v",
+    "privateKey": "~/Library/Application Support/mygo/update-keys-cloudfile/mygo-update.key"
+  },
   "macos": {
     "icon": "resources/logo.icns"
   }
