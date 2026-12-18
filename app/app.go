@@ -584,7 +584,7 @@ func (a *App) startupCloudSync() {
 	// 逐层比对云端可直接修补，不必清掉重建。增量失败再回退全量。
 	if a.store.LastIndexed(ctx).IsZero() {
 		logf("[索引] 缓存为空，启动全量索引")
-		a.startIndexJob(false)
+		a.startIndexJob()
 		return
 	}
 	// 中断态区分：全量中断（SyncAll 单事务未提交，entries 仍是上次完整
@@ -593,7 +593,7 @@ func (a *App) startupCloudSync() {
 	if a.store.IndexInterrupted(ctx) {
 		if mode := a.store.IndexInterruptedMode(ctx); mode != "full" {
 			logf("[索引] 上次增量校验中断，缓存状态不可信，走全量重建")
-			a.startIndexJob(false)
+			a.startIndexJob()
 			return
 		}
 		logf("[索引] 上次全量索引中断，缓存仍是上次完整快照，走增量校验修补")
@@ -660,7 +660,7 @@ func (a *App) startIncrJob() {
 				logf("[索引] 增量校验失败，回退全量: %v", err)
 				a.idxRunning = false
 				a.idxCancel = nil
-				go a.startIndexJob(false)
+				go a.startIndexJob()
 				return
 			}
 			a.idxNotice = fmt.Sprintf("增量校验完成：扫描 %d 个目录（跳过 %d 个未变化的），更新 %d 项、移除 %d 项，共 %d 项",
@@ -678,12 +678,11 @@ func (a *App) startIncrJob() {
 	})
 }
 
-// startIndexJob 后台全量索引（整树一次拉取 + 单事务差量同步）。
-// rebuild=true 为用户手动重建或整树校验（不设"进行中"中断标志之外的差别：
-// 两者都走 SyncAll 差量，旧条目由快照决定去留）。完成后刷新当前云端目录视图。
-// 可从任意 goroutine 调用（prologue 的状态写入走 win.Update 到主线程）；
-// 现有调用点都在主线程（同步执行 win.Update 即当前帧生效）。
-func (a *App) startIndexJob(verifyOnly bool) {
+// startIndexJob 后台全量索引（整树一次拉取 + 单事务差量同步，快照外的
+// 旧条目删除）。成功后清中断标志并写 indexed_at。完成后刷新当前云端目录
+// 视图。可从任意 goroutine 调用（prologue 的状态写入走 win.Update 到主
+// 线程；主线程调用点同步执行 win.Update 即当前帧生效）。
+func (a *App) startIndexJob() {
 	if a.idxRunning {
 		return
 	}
@@ -694,9 +693,7 @@ func (a *App) startIndexJob(verifyOnly bool) {
 		a.idxNeedStop = false
 		a.idxErr = ""
 		a.idxTotal = 0
-		if !verifyOnly {
-			a.idxDone = 0
-		}
+		a.idxDone = 0
 		_ = a.store.StartIndexing(context.Background(), "full")
 	})
 	a.Safego("startIndexJob", func() {
@@ -719,23 +716,23 @@ func (a *App) startIndexJob(verifyOnly bool) {
 			return nil
 		})
 		if err != nil {
-			a.win.Update(func() { a.idxJobDone(verifyOnly, err) })
+			a.win.Update(func() { a.idxJobDone(err) })
 			return
 		}
 		a.win.Update(func() { a.idxTotal = len(items) })
 		err = a.store.SyncAll(ctx, items, progress)
 		a.win.Update(func() { // 收尾必投递（进度终值 + 结果）
 			a.idxDone = len(items)
-			if err == nil && !verifyOnly {
+			if err == nil {
 				_ = a.store.FinishIndexing(context.Background())
 			}
-			a.idxJobDone(verifyOnly, err)
+			a.idxJobDone(err)
 		})
 	})
 }
 
-// idxJobDone 索引/整树校验收尾：更新状态、留通知、刷新当前云端目录。
-func (a *App) idxJobDone(verifyOnly bool, err error) {
+// idxJobDone 索引收尾：更新状态、留通知、刷新当前云端目录。
+func (a *App) idxJobDone(err error) {
 	a.idxRunning = false
 	a.idxCancel = nil
 	a.idxNeedStop = false
@@ -750,13 +747,8 @@ func (a *App) idxJobDone(verifyOnly bool, err error) {
 		}
 		return
 	}
-	if verifyOnly {
-		a.idxNotice = fmt.Sprintf("整树校验完成，共 %d 项", a.idxTotal)
-		logf("[索引] 整树校验完成 共 %d 项", a.idxTotal)
-	} else {
-		a.idxNotice = fmt.Sprintf("索引完成，共 %d 项", a.idxTotal)
-		logf("[索引] 索引完成 共 %d 项", a.idxTotal)
-	}
+	a.idxNotice = fmt.Sprintf("索引完成，共 %d 项", a.idxTotal)
+	logf("[索引] 索引完成 共 %d 项", a.idxTotal)
 	// 当前在云端某目录则刷新视图（SyncAll 用差量，当前目录大概率有变化）
 	if a.cloud.cwd == "." {
 		entries, _, _ := a.store.List(context.Background(), ".")

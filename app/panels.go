@@ -363,7 +363,7 @@ func (a *App) indexPanel(c *ui.Context) {
 				}
 			} else if ui.PrimaryButton(c.Key("index-rebuild"), "重建索引").Clicked() {
 				logf("[索引] 用户手动重建索引")
-				a.startIndexJob(false)
+				a.startIndexJob()
 			}
 			if ui.Button(c.Key("index-close"), "×").Clicked() {
 				a.showTrans = false
