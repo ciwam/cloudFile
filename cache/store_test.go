@@ -5,6 +5,7 @@ package cache
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -368,4 +369,45 @@ func TestResetForAccount(t *testing.T) {
 	if v, _ := s.GetMeta(ctx, "cred.password"); v != "enc" {
 		t.Fatal("cred.* 凭据应保留")
 	}
+}
+
+// TestRenameCascadesWildcardName 回归：目录名含 LIKE 通配符（_ %）时，
+// 级联删除/改名不得波及无关子树（data_2024 与 dataX2024）。
+func TestRenameCascadesWildcardName(t *testing.T) {
+	s := openT2(t)
+	ctx := context.Background()
+	for _, p := range []string{"data_2024", "data_2024/f", "dataX2024", "dataX2024/g", "pct%50", "pct%50/h"} {
+		if err := s.Put(ctx, vfs.Info{Path: p, Name: base(p), IsDir: !strings.Contains(p, ".")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 改名 data_2024 → renamed：dataX2024 的子树不得被改写
+	if err := s.Rename(ctx, "data_2024", "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	sub, ok, _ := s.List(ctx, "dataX2024")
+	if !ok || len(sub) != 1 || sub[0].Path != "dataX2024/g" {
+		t.Fatalf("通配符名目录的无关子树不应被改写, ok=%v sub=%+v", ok, sub)
+	}
+	sub, ok, _ = s.List(ctx, "renamed")
+	if !ok || len(sub) != 1 || sub[0].Path != "renamed/f" {
+		t.Fatalf("改名后子树应跟随, ok=%v sub=%+v", ok, sub)
+	}
+	// 删除 data_2024：dataX2024 不得被级联删
+	if err := s.Delete(ctx, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if sub, ok, _ = s.List(ctx, "dataX2024"); !ok || len(sub) != 1 {
+		t.Fatalf("通配符名目录的无关子树不应被级联删除")
+	}
+	if sub, ok, _ = s.List(ctx, "pct%50"); !ok || len(sub) != 1 {
+		t.Fatalf("含 %% 的目录名不受影响")
+	}
+}
+
+func base(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }

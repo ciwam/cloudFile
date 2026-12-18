@@ -175,12 +175,19 @@ func (s *Store) Put(ctx context.Context, i vfs.Info) error {
 	return err
 }
 
+// likeEscape 转义路径里的 LIKE 通配符（配合 SQL 的 ESCAPE '\' 子句）——
+// 未转义时目录名含 %/_（如 data_2024）会让级联删除/改名波及无关子树。
+func likeEscape(dir string) string {
+	if dir == "." || dir == "" {
+		return ""
+	}
+	return strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(dir)
+}
+
 // Delete 删除记录；目录时级联删除所有后代。
 func (s *Store) Delete(ctx context.Context, path string) error {
-	prefix := path + "/%"
-	if path == "." {
-		prefix = "/%"
-	}
+	esc := likeEscape(path)
+	prefix := esc + "/%"
 	// 墓碑：123 盘 LIST 最终一致性会让已删条目在 PROPFIND 结果里残留数分钟，
 	// 记录删除以防 verify 把残留当作"新增"重新写回缓存（列表闪烁的根源）。
 	if path != "." {
@@ -190,7 +197,7 @@ func (s *Store) Delete(ctx context.Context, path string) error {
 			path, time.Now().Unix())
 	}
 	_, err := s.db.ExecContext(ctx,
-		`DELETE FROM entries WHERE path = ? OR path LIKE ?`, path, prefix)
+		`DELETE FROM entries WHERE path = ? OR (path LIKE ? ESCAPE '\' AND path <> ?)`, path, prefix, path)
 	return err
 }
 
@@ -206,23 +213,35 @@ func (s *Store) Tombstoned(ctx context.Context, path string, maxAge time.Duratio
 // ClearDir 清空某目录（含其全部子树）的缓存条目与墓碑：手动刷新强制以
 // 云端为准时用，防止墓碑把云端真实存在的条目挡在外面。
 func (s *Store) ClearDir(ctx context.Context, dir string) error {
-	prefix := dir + "/%"
+	esc := likeEscape(dir)
+	prefix := esc + "/%"
+	// 根目录：parent='' 是第一层；parent='.' 不存在（根子项 parent 为 ''）
+	if dir == "." || dir == "" {
+		if _, err := s.db.ExecContext(ctx,
+			`DELETE FROM entries WHERE parent = ?`, ""); err != nil {
+			return err
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM tombstones`); err != nil {
+			return err
+		}
+		return nil
+	}
 	if _, err := s.db.ExecContext(ctx,
-		`DELETE FROM entries WHERE parent = ? OR path = ? OR path LIKE ?`, dir, dir, prefix); err != nil {
+		`DELETE FROM entries WHERE parent = ? OR path = ? OR (path LIKE ? ESCAPE '\' AND path <> ?)`, dir, dir, prefix, dir); err != nil {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx,
-		`DELETE FROM tombstones WHERE path = ? OR path LIKE ?`, dir, prefix)
+		`DELETE FROM tombstones WHERE path = ? OR (path LIKE ? ESCAPE '\' AND path <> ?)`, dir, prefix, dir)
 	return err
 }
 
 // Rename 重命名：目录时级联更新所有后代路径（parent_id 树下只改受影响行的 path 与 parent）。
 func (s *Store) Rename(ctx context.Context, oldPath, newPath string) error {
-	oldPrefix := oldPath + "/%"
+	oldEsc := likeEscape(oldPath)
+	oldPrefix := oldEsc + "/%"
 	newPrefix := newPath + "/"
 	if oldPath == "." {
 		oldPrefix = "/%"
-		newPrefix = newPath + "/"
 	}
 	// 1. 更新后代：path/parent 前缀整段替换（"/old" → "/new"）。substr
 	// 偏移按 SQLite 字符语义（UTF-8 码点）计——Go len 是字节数，中文目录
@@ -237,11 +256,12 @@ UPDATE entries SET
 		WHEN parent = ? THEN ?
 		ELSE ? || substr(parent, ?)
 	END
-WHERE path LIKE ? OR parent = ? OR parent LIKE ?`,
+WHERE (path LIKE ? ESCAPE '\' AND path <> ?) OR parent = ? OR (parent LIKE ? ESCAPE '\' AND parent <> ?)`,
+		newPrefix, skip, oldPath, newPath,
 		newPrefix, skip,
-		oldPath, newPath,
-		newPrefix, skip,
-		oldPrefix, oldPath, oldPrefix)
+		oldPrefix, oldPath,
+		oldPath,
+		oldPrefix, oldPath, oldEsc)
 	if err != nil {
 		return err
 	}
