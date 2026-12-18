@@ -6,7 +6,6 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,18 +20,22 @@ import (
 const updateRepo = "ciwam/cloudFile"
 
 // updateMirrors 国内下载加速镜像（依次尝试，最后一个官方源兜底）。
-// 镜像只改写 github.com 的下载地址（releases/download/...），路径原样拼接；
-// api.github.com 的检查请求不走镜像（镜像不代理 API），检查超时短、
-// 失败静默，用户也可在设置页手动检查。
+// 镜像只改写 github.com 的下载地址（releases/download/...），路径原样
+// 拼接。顺序按实测可用性排（2026-12）：gh-proxy.com 通、ghfast.top 通、
+// ghproxy.net 当前连不通——排后面只作备用，别让它先耗超时预算。
 var updateMirrors = []string{
-	"https://ghproxy.net/",
 	"https://gh-proxy.com/",
 	"https://ghfast.top/",
+	"https://ghproxy.net/",
 	"", // 官方直连兜底
 }
 
-// checkTimeout 检查更新请求超时；下载由 mygo.Updater 自带停滞看门狗管。
-const checkTimeout = 10 * time.Second
+// perRequestTimeout 单请求超时（连接+响应头）。多源依次尝试，单源卡死
+// 不能拖垮整个检查。
+const perRequestTimeout = 6 * time.Second
+
+// checkTimeout 整个检查的总预算：镜像列表可能逐个试，给足轮转余量。
+const checkTimeout = 30 * time.Second
 
 // UpdateSource 实现 mygo.UpdateSource：Manifest 读最新 release 的
 // update-<platform>.json（GitHub API 拿 release 元数据，资产直链交给
@@ -60,22 +63,11 @@ func (s *updateSource) Manifest(ctx context.Context, prereleases bool) (io.ReadC
 	if rc, err := s.Open(ctx, latest); err == nil {
 		return rc, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releaseAPI, nil)
+	rc, err := s.get(ctx, releaseAPI)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("检查更新失败（网络不通或被限流）: %w", err)
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("检查更新失败: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, errors.New("还没有发布过更新")
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("检查更新失败: GitHub 返回 %s", resp.Status)
-	}
+	defer rc.Close()
 	var rel struct {
 		TagName string `json:"tag_name"`
 		Assets  []struct {
@@ -85,7 +77,7 @@ func (s *updateSource) Manifest(ctx context.Context, prereleases bool) (io.ReadC
 			Size       int64  `json:"size"`
 		} `json:"assets"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
+	if err := json.NewDecoder(io.LimitReader(rc, 1<<20)).Decode(&rel); err != nil {
 		return nil, fmt.Errorf("解析更新信息失败: %w", err)
 	}
 	for _, a := range rel.Assets {
@@ -132,7 +124,11 @@ func (s *updateSource) Open(ctx context.Context, url string) (io.ReadCloser, err
 }
 
 func (s *updateSource) get(ctx context.Context, url string) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	// 单请求独立超时：外层 ctx 是整个检查的总预算，一个连不通的镜像
+	// 不能把它耗光（否则可用镜像没轮到就整体失败）
+	reqCtx, cancel := context.WithTimeout(ctx, perRequestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -163,13 +159,13 @@ func (a *App) checkForUpdate() {
 	a.Safego("checkForUpdate", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
 		defer cancel()
-		src := &updateSource{client: &http.Client{Timeout: checkTimeout}}
+		src := &updateSource{client: &http.Client{}}
 		mygo.Updater.SetSource(src)
 		upd, err := mygo.Updater.Check(ctx)
 		win.Update(func() {
 			a.upd.checking = false
 			if err != nil {
-				a.upd.err = err.Error()
+				a.upd.err = updateErrText(err)
 				return
 			}
 			a.upd.available = upd
@@ -178,6 +174,17 @@ func (a *App) checkForUpdate() {
 			}
 		})
 	})
+}
+
+// updateErrText 把 mygo 更新检查的错误转成用户能看懂的短句（去掉
+// "mygo: checking for updates:" 前缀，请求细节进日志）。
+func updateErrText(err error) string {
+	msg := err.Error()
+	for _, p := range []string{"mygo: checking for updates: ", "mygo: "} {
+		msg = strings.TrimPrefix(msg, p)
+	}
+	logf("[更新] 检查失败: %v", err)
+	return msg
 }
 
 // installUpdate 下载并安装更新（后台 goroutine）：校验签名后原子替换

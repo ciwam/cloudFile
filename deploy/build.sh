@@ -200,11 +200,13 @@ PYEOF
   echo "  Release id=$rel_id"
 
   echo "==> 上传产物"
-  # 只传应用内检查更新需要的：签名更新档（tar.gz）+ 更新清单 + 校验和。
-  # dmg/zip/install.sh 是人工下载用的本地成品，不进 Release。
-  for f in "$KEEP_DIR"/cloudfile-*.tar.gz "$KEEP_DIR"/update-*.json "$KEEP_DIR"/SHA256SUMS; do
+  # Release 资产：macOS dmg 与 Windows zip（人工下载安装用）+ 签名更新档
+  # tar.gz 与清单（应用内检查更新用；tar.gz 解压即 .app，更新器拿它
+  # 原子替换 /Applications 里的旧版）+ 校验和。
+  for f in "$KEEP_DIR"/cloudfile-*.dmg "$KEEP_DIR"/cloudFile-windows-amd64.zip \
+           "$KEEP_DIR"/cloudfile-*.tar.gz "$KEEP_DIR"/update-*.json "$KEEP_DIR"/SHA256SUMS; do
     [[ -f "$f" ]] || continue
-    local name size
+    local name
     name=$(basename "$f")
     echo "  上传 $name ($(du -h "$f" | cut -f1))"
     local up_url
