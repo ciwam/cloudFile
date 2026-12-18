@@ -52,7 +52,10 @@ do_pack() {
   clean_go_cache
 
   echo "==> mygo build（macOS .app/.dmg + Windows exe）"
-  go tool mygo build -skip-notarize -sign - \
+  # 打包也用稳定的自签证书：ad-hoc 签名（-sign -）每次构建身份都变，
+  # 覆盖安装 /Applications 后 Keychain 的"始终允许"授权失效，用户每次
+  # 更新都要重新输密码、重新同意权限申请
+  go tool mygo build -skip-notarize -sign "cloudFile Dev" \
     -platform darwin/arm64,windows/amd64
 
   clean_packaging
