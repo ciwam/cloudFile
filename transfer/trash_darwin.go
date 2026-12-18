@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -34,7 +35,7 @@ func renameToTrash(path string) error {
 	dst := filepath.Join(trash, name)
 	if _, err := os.Stat(dst); err == nil {
 		// 同名：加时间戳
-		dst = filepath.Join(trash, fmt.Sprintf("%s.%d%s", name, time.Now().UnixNano(), filepath.Ext(name)))
+		dst = filepath.Join(trash, fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, filepath.Ext(name)), time.Now().UnixNano(), filepath.Ext(name)))
 	}
 	if err := os.Rename(path, dst); err != nil {
 		return err
