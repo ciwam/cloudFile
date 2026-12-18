@@ -508,7 +508,27 @@ func (s *Store) SyncAll(ctx context.Context, entries []vfs.Info, progress func(d
 		return err
 	}
 	defer stmt.Close()
+	cutoff := time.Now().Add(-time.Hour).Unix()
+	// 墓碑内条目一次取出（事务内不能用 s.tombstoneAt——它走连接池，
+	// MaxOpenConns(1) 时被本事务占住会死锁）
+	tombstoned := map[string]bool{}
+	if rows, err := tx.QueryContext(ctx,
+		`SELECT path FROM tombstones WHERE deleted_at > ?`, cutoff); err == nil {
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil {
+				tombstoned[p] = true
+			}
+		}
+		rows.Close()
+	}
 	for _, e := range entries {
+		// 墓碑内的条目：近期删除过，123 盘 PROPFIND 残留窗口里 Walk 仍会
+		// 返回它——写回会让已删文件复活（幽灵条目）。跳过；墓碑过期后
+		// 自然放行。窗口与调用方 verify 的 tombstoneTTL 一致（1h）。
+		if tombstoned[e.Path] {
+			continue
+		}
 		parent := vfsParent(e.Path)
 		if _, err := stmt.ExecContext(ctx,
 			parent, e.Name, e.Path, e.Size, boolInt(e.IsDir), e.ModTime.Unix(), e.ETag, time.Now().Unix()); err != nil {
@@ -534,7 +554,10 @@ DELETE FROM entries WHERE path NOT IN (SELECT value FROM json_each(?))`)
 	if _, err := del.ExecContext(ctx, string(b)); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM tombstones`); err != nil {
+	// 只清已过期墓碑：未过期的还在保护窗口内，全清会让残留条目在下次
+	// verify 写回（幽灵条目）
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM tombstones WHERE deleted_at <= ?`, cutoff); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -580,4 +603,12 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// tombstoneAt 读 path 的墓碑时间（无墓碑返回 0）。
+func (s *Store) tombstoneAt(ctx context.Context, path string) (int64, error) {
+	var t int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT deleted_at FROM tombstones WHERE path = ?`, path).Scan(&t)
+	return t, err
 }

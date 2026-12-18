@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"time"
 
@@ -411,32 +412,52 @@ func (a *App) applyReconnect() {
 		a.cloud.loadErr = "正在停止索引，完成后自动重连…"
 		return
 	}
-	fs := webdav.New(webdav.Config{BaseURL: server, Username: user, Password: a.reconPwd})
-	// 连通性校验：列根目录，失败不换（旧凭据还在用）
+	// 连通性校验（fs.List 最长 15s）放 goroutine：主线程同步跑会冻结
+	// 窗口（Round 4 I2a）。弹窗保持打开显示"连接中…"，完成后接管。
+	// 重连参数此刻在主线程捕获成局部值。
+	pwd := a.reconPwd
+	a.showReconnect = true
+	a.cloud.loadErr = "正在连接…"
+	go func() {
+		if err := a.verifyAndApplyReconnect(server, user, pwd, strings.TrimSpace(a.reconnectName)); err != nil {
+			a.win.Update(func() {
+				a.cloud.loadErr = "重连失败: " + err.Error()
+			})
+			return
+		}
+	}()
+}
+
+// verifyAndApplyReconnect 重连的网络校验与切换（goroutine 里跑；状态
+// 写回走 win.Update）。成功时弹窗关闭、云端栏刷新。
+func (a *App) verifyAndApplyReconnect(server, user, pwd, name string) error {
+	fs := webdav.New(webdav.Config{BaseURL: server, Username: user, Password: pwd})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if _, err := fs.List(ctx, "."); err != nil {
 		logf("[重连] 校验失败 %s: %v", server, err)
-		a.cloud.loadErr = "连接失败: " + err.Error()
-		return
+		return fmt.Errorf("连接失败: %w", err)
 	}
-	name := strings.TrimSpace(a.reconnectName)
-	if err := a.creds.Save(server, user, a.reconPwd, name); err != nil {
+	a.win.Update(func() { a.showReconnect = false })
+	if err := a.creds.Save(server, user, pwd, name); err != nil {
 		logf("[重连] 凭据保存失败（本次会话仍用新值）: %v", err)
 	}
 	// 账号指纹：不同账号/密码的云端可读路径不同，旧索引对新视角无效。
 	// 指纹变化即清缓存，索引状态归零，启动流程会自动全量重建。
-	if reset, err := a.store.ResetForAccount(context.Background(), a.accountFingerprint(server, user, a.reconPwd)); err != nil {
+	if reset, err := a.store.ResetForAccount(context.Background(), a.accountFingerprint(server, user, pwd)); err != nil {
 		logf("[重连] 缓存重置失败（继续，用旧缓存）: %v", err)
 	} else if reset {
 		logf("[重连] 账号已变化，本地索引已清除，将重新全量索引")
 	}
-	a.fs = fs
-	a.tq.SetFS(fs)
-	a.cloudName = cmp.Or(name, "云端")
-	a.showReconnect = false
-	logf("[重连] 已切换到 %s 账号=%s 显示名=%s", server, user, a.cloudName)
-	a.navigatePane(a.cloud, ".")
+	// 状态写回主线程（本函数在 goroutine 里跑，Round 4 I2）
+	a.win.Update(func() {
+		a.fs = fs
+		a.tq.SetFS(fs)
+		a.cloudName = cmp.Or(name, "云端")
+		logf("[重连] 已切换到 %s 账号=%s 显示名=%s", server, user, a.cloudName)
+		a.navigatePane(a.cloud, ".")
+	})
+	return nil
 }
 
 // accountFingerprint 账号指纹：服务器+用户名+密码（不同应用密码的可读

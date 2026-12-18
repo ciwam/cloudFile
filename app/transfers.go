@@ -434,8 +434,17 @@ func (a *App) startMigrate(dest string, delRemote bool) {
 						continue
 					}
 					// 数据安全：任何下载任务未成功（失败/取消/丢记录）就不删
-					// 云端原文件——宁可少删，不可误删
+					// 云端原文件——宁可少删，不可误删。特别地，"清除已完成"
+					// 会把 Done 记录从队列删掉：StatesByID 少返回任何一个 id
+					// 都说明校验不完整，必须保留云端副本。
 					states := a.tq.StatesByID(ids)
+					if len(states) != len(ids) {
+						logf("[回迁] 记录不完整（%d/%d），云端副本保留", len(states), len(ids))
+						win.Update(func() {
+							a.cloud.loadErr = "下载记录已不完整（可能被清除），云端副本已保留，请手动核对"
+						})
+						return
+					}
 					var failed []string
 					for _, tk := range states {
 						if tk.State != transfer.StateDone {

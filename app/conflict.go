@@ -195,8 +195,8 @@ func (a *App) enqueueUploadPlan(pu *pendingUpload, choice string, fallback strin
 			a.uploadAndDeleteAwait(pu.batch, locals)
 		}
 	})
-	a.showTrans = true
-	if a.win != nil { // headless 测试无窗口
+	if a.win != nil { // headless 测试无窗口（apply 在测试 goroutine 直跑）
+		a.showTrans = true
 		a.win.Invalidate()
 	}
 }

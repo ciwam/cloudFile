@@ -634,25 +634,19 @@ func (a *App) startupCloudSync() {
 // mtime 未变的子树整支跳过。失败回退全量（同 startIndexJob 链路，进度
 // 照常展示）。完成后刷新当前云端目录视图。
 func (a *App) startIncrJob() {
-	ctx, cancel := context.WithCancel(context.Background())
-	started := false
-	// 检查与置位同帧原子（与 startIndexJob 一致）。
-	a.win.Update(func() {
-		if a.idxRunning {
-			return
-		}
-		a.idxRunning = true
-		a.idxCancel = cancel
-		a.idxNeedStop = false
-		a.idxErr = ""
-		a.idxTotal = 0
-		a.idxDone = 0
-		started = true
-	})
-	if !started {
-		cancel()
+	// 调用点都在主线程（启动/回退），检查与置位同步完成——win.Update 是
+	// 异步投递，用它包检查会让 started 恒 false、索引永不启动（8a8bc09
+	// 的回归，Round 4 C1 + Round 7 #1 抓出）。
+	if a.idxRunning {
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.idxRunning = true
+	a.idxCancel = cancel
+	a.idxNeedStop = false
+	a.idxErr = ""
+	a.idxTotal = 0
+	a.idxDone = 0
 	a.Safego("startIncrJob", func() {
 		defer cancel()
 		lastPosted := -1
@@ -705,27 +699,21 @@ func (a *App) startIncrJob() {
 // 视图。可从任意 goroutine 调用（prologue 的状态写入走 win.Update 到主
 // 线程；主线程调用点同步执行 win.Update 即当前帧生效）。
 func (a *App) startIndexJob() {
-	ctx, cancel := context.WithCancel(context.Background())
-	started := false
-	// 检查与置位同帧原子：回退调用（go 起 goroutine）与主线程的时序不再
-	// 影响"是否启动"——FIFO 保证回退的清标志先于本 prologue 执行。
-	a.win.Update(func() {
-		if a.idxRunning {
-			return
-		}
-		a.idxRunning = true
-		a.idxCancel = cancel
-		a.idxNeedStop = false
-		a.idxErr = ""
-		a.idxTotal = 0
-		a.idxDone = 0
-		_ = a.store.StartIndexing(context.Background(), "full")
-		started = true
-	})
-	if !started {
-		cancel()
+	// 调用点都在主线程（启动/回退 goroutine 亦会先投递清标志再走到这里，
+	// win.Update FIFO 保证顺序），检查与置位同步完成。回退竞态的真正
+	// 防护是回退处先在 win.Update 里清 idxRunning 再 go 本函数——
+	// 本函数的检查读到的已是清后状态。
+	if a.idxRunning {
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.idxRunning = true
+	a.idxCancel = cancel
+	a.idxNeedStop = false
+	a.idxErr = ""
+	a.idxTotal = 0
+	a.idxDone = 0
+	_ = a.store.StartIndexing(context.Background(), "full")
 	a.Safego("startIndexJob", func() {
 		defer cancel()
 		// 进度节流：十万级条目逐条 win.Update 会把主线程消息队列灌满，
@@ -775,11 +763,13 @@ func (a *App) idxJobDone(err error) {
 	a.idxCancel = nil
 	a.idxNeedStop = false
 	// 索引停止后有待执行的重连：接力完成（重连时索引必须已停，见
-	// applyReconnect 的说明）。
+	// applyReconnect 的说明）。idxJobDone 已在主线程（win.Update 回调），
+	// 同步执行 applyReconnect——它在主线程改 UI 状态与 navigatePane，
+	// 后台 goroutine 直改会与 view 竞争（Round 4 I2）。
 	if a.pendingReconnect {
 		a.pendingReconnect = false
 		logf("[重连] 索引已停止，继续执行重连")
-		go a.applyReconnect()
+		a.applyReconnect()
 		return
 	}
 	if err != nil {

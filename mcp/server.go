@@ -258,17 +258,20 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Method {
 	case "initialize":
+		// initialize 同样要求会话令牌：客户端配置里本来就带
+		// Mcp-Session-Id header（README 的安装命令如此），不设免认证
+		// 豁免——否则本机任意进程 POST 一次 initialize 即可拿到令牌，
+		// 调全部工具（读传任意本地文件/递归删云端）。
+		if r.Header.Get("Mcp-Session-Id") != token {
+			s.writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: idOf(req.ID), Error: &rpcError{Code: -32000, Message: "invalid session"}})
+			return
+		}
 		var params struct {
 			ClientInfo struct {
 				Name string `json:"name"`
 			} `json:"clientInfo"`
 		}
 		_ = json.Unmarshal(req.Params, &params)
-		session := token // 简化：会话 ID 即本次启动令牌
-		s.mu.Lock()
-		s.sessions[session] = true
-		s.mu.Unlock()
-		w.Header().Set("Mcp-Session-Id", session)
 		s.writeRPC(w, rpcResponse{JSONRPC: "2.0", ID: idOf(req.ID), Result: map[string]any{
 			"protocolVersion": "2025-03-26",
 			"capabilities":    map[string]any{"tools": map[string]any{}},

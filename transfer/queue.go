@@ -401,6 +401,16 @@ func (q *Queue) EnqueueDownloadETag(remote, local string, size int64, etag strin
 			}
 		}
 	}
+	// 落点去重：不同云端路径的同名文件下载到同一本地目录时，两个任务
+	// 会并发写同一个 .part 交错产生损坏数据——后到的落点改为 name(1).ext。
+	for _, t2 := range q.tasks {
+		if t2.Kind == "download" && t2.Local == local {
+			switch t2.State {
+			case StatePending, StateRunning, StateVerifying:
+				local = uniqueLocalPath(local)
+			}
+		}
+	}
 	q.nextID++
 	t := &Task{ID: q.nextID, Kind: "download", Remote: remote, Local: local, Size: size, State: StatePending, ETag: etag}
 	q.tasks = append(q.tasks, t)

@@ -52,6 +52,14 @@ func New(cfg Config) *FS {
 				// 置空 TLSNextProto 禁用 h2（Go 对 https 默认自动启用）。
 				TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
 				ResponseHeaderTimeout: headerTimeout,
+				// 连接建立阶段不受 ResponseHeaderTimeout 保护（它从请求写完
+				// 才计时）——对黑洞地址默认等 OS 级 SYN 重试（可达 75s+），
+				// 配上拨号/TLS/空闲连接超时
+				DialContext: (&net.Dialer{
+					Timeout: 15 * time.Second,
+				}).DialContext,
+				TLSHandshakeTimeout: 10 * time.Second,
+				IdleConnTimeout:     90 * time.Second,
 			},
 			// 不设 Client.Timeout——它计入 body 全程收发，大文件传输超 30s 必被
 			// 掐断。请求卡死由 ctx 取消（传输任务取消）与 ResponseHeaderTimeout 兜底。

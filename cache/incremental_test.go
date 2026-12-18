@@ -393,9 +393,9 @@ func TestIncrementalEmptyCache(t *testing.T) {
 	assertPaths(t, dumpCache(t, s), []string{"a", "a/f1.txt", "b", "b/c", "b/c/deep.txt"})
 }
 
-// TestIncrementalNeverIndexedDir mtime 未变但缓存缺子树条目（中断残留态）
-// 时凭 mtime 跳过——增量是乐观策略，中断态由 indexing 标志兜底（中断后
-// 标志残留，下次启动走全量重建），增量不承担补齐职责。
+// TestIncrementalNeverIndexedDir 缓存只有目录壳（无子记录）时即使 mtime
+// 一致也要下潜补齐——ClearDir 手动刷新只重写第一层，无此条件会让子树
+// 永久脱离索引。
 func TestIncrementalNeverIndexedDir(t *testing.T) {
 	f := newFakeFS()
 	t0 := time.Unix(1000, 0)
@@ -415,12 +415,17 @@ func TestIncrementalNeverIndexedDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// b 的 mtime 未变：凭 mtime 跳过，b/c 不被补齐（乐观策略的已知边界）
-	if res.Skipped != 2 || res.Total != 3 {
-		t.Fatalf("b 应凭 mtime 跳过（中断态由 indexing 标志兜底）, got %+v", res)
+	// b 的 mtime 未变但缓存无其子记录（只有壳）：新逻辑下潜补齐——
+	// 否则手动刷新（ClearDir 只重写第一层）留下的空壳会让子树永久
+	// 脱离索引。a 有完整子记录仍跳过。
+	if res.Skipped != 1 {
+		t.Fatalf("a 应凭 mtime+子记录跳过, got %+v", res)
 	}
-	if getEntry(t, s, "b/c/deep.txt") != nil {
-		t.Fatal("b/c/deep.txt 不应被补齐（mtime 未变不下潜）")
+	if res.Total != 5 {
+		t.Fatalf("b 的缺失子树应被补齐, got %+v", res)
+	}
+	if getEntry(t, s, "b/c/deep.txt") == nil {
+		t.Fatal("b/c/deep.txt 应被补齐（壳检测触发下潜）")
 	}
 }
 

@@ -126,16 +126,22 @@ func (s *Store) IncrementalSync(ctx context.Context, fs vfs.FS, root string, pro
 				res.Removed += n0 - n1
 			}
 		}
-		// 子目录下潜判定：mtime 相同即整支跳过。中断安全由 indexing
-		// 标志保证——增量中断则标志残留，下次启动走全量重建，不存在
-		// "部分索引且标志已清"的缓存状态。
+		// 子目录下潜判定：mtime 相同且缓存里确有其子记录才整支跳过
+		// （伪代码第三条件）。缺"缓存有子记录"检查的场景：手动刷新
+		// ClearDir 清掉目录全部后代只重写第一层——重写的子目录行带云端
+		// 当前 mtime，若无此条件则下次增量把"只有壳没有内容"的子树永久
+		// 跳过（搜索/索引看不到，直到 mtime 变化或全量重建）。
 		for _, e := range cloud {
 			if !e.IsDir {
 				continue
 			}
 			if c, ok := cachedSet[e.Path]; ok && c.ModTime.Unix() == e.ModTime.Unix() {
-				res.Skipped++
-				continue
+				kids, _, kerr := s.List(ctx, e.Path)
+				if kerr == nil && len(kids) > 0 {
+					res.Skipped++
+					continue
+				}
+				// 缓存无子记录（空壳或空目录）：下潜确认
 			}
 			if err := walk(e.Path); err != nil {
 				return err
