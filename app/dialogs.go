@@ -133,7 +133,7 @@ func (a *App) dialogs(c *ui.Context) {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Radio(c, &a.migrateCustom, true, "其他位置")
 			if a.migrateCustom {
-				if ui.TextInput(c, &a.migrateCustomDir).Grow(1).Placeholder("/Users/…").Submitted() {
+				if ui.TextInput(c, &a.migrateCustomDir).Grow(1).Placeholder(mustHome()).Submitted() {
 					a.confirmMigrate = false
 					a.startMigrateCustom(false)
 				}

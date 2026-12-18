@@ -141,6 +141,43 @@ func TestParentDirAndLocalPath(t *testing.T) {
 	}
 }
 
+// TestWindowsLocalPath 验证 Windows 路径语义：vpath 是 slash 形式的绝对
+// 路径（C:/Users/x），localPath 原样返回——加前导 / 会拼出 /C:\... 非法
+// 路径（"volume label syntax is incorrect"，Windows 本地栏曾整体不可用）。
+func TestWindowsLocalPath(t *testing.T) {
+	old := localGOOS
+	localGOOS = "windows"
+	defer func() { localGOOS = old }()
+
+	cases := []struct{ vpath, want string }{
+		{"C:/Users/v-wangsong", "C:/Users/v-wangsong"},
+		{"C:/Users/x/file.txt", "C:/Users/x/file.txt"},
+	}
+	for _, c := range cases {
+		if got := localPath(c.vpath); got != c.want {
+			t.Errorf("localPath(%q) = %q, want %q", c.vpath, got, c.want)
+		}
+	}
+	if got := toLocalVPath(`C:\Users\v-wangsong`); got != "C:/Users/v-wangsong" {
+		t.Errorf("toLocalVPath 反斜杠 = %q", got)
+	}
+	if got := toLocalVPath("/Users/x"); got != "/Users/x" {
+		t.Errorf("toLocalVPath 绝对路径 = %q", got)
+	}
+	// vpath 往返：绝对路径 → vpath → localPath 应还原
+	orig := `C:\Users\v-wangsong\Documents`
+	if got := localPath(toLocalVPath(orig)); got != "C:/Users/v-wangsong/Documents" {
+		t.Errorf("往返 = %q", got)
+	}
+	// parentDir 在 Windows vpath 上正确导航到盘符根
+	if got := parentDir("C:/Users"); got != "C:" {
+		t.Errorf(`parentDir("C:/Users") = %q, want "C:"`, got)
+	}
+	if got := parentDir("C:"); got != "." {
+		t.Errorf(`parentDir("C:") = %q, want "."`, got)
+	}
+}
+
 func TestPreviewClassification(t *testing.T) {
 	cases := []struct {
 		name string

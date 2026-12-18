@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -145,12 +146,16 @@ type App struct {
 // logMaxLines 日志面板保留的行数上限（环形截断，最旧的丢）。
 const logMaxLines = 500
 
+// localGOOS 本地栏路径语义的平台（localPath/toLocalVPath 依赖）。
+// 独立变量而非直接读 runtime.GOOS：测试可覆盖来验证 Windows 分支。
+var localGOOS = runtime.GOOS
+
 // 云端列表抖动窗口：状态持续超过该时长才视为真实变化。删除方向短一些——
 // 已删文件的残留早清掉早好（期间重进目录会看到不存在的文件）；新增方向
 
 func New(fs vfs.FS, store *cache.Store) *App {
 	a := &App{fs: fs, store: store, tq: transfer.NewQueue(), panelHeight: 190, lastPane: "local"}
-	a.local = &pane{side: "local", cwd: strings.TrimPrefix(mustHome(), "/"), selected: -1}
+	a.local = &pane{side: "local", cwd: toLocalVPath(mustHome()), selected: -1}
 	a.cloud = &pane{side: "cloud", cwd: ".", selected: -1}
 	return a
 }
@@ -185,7 +190,7 @@ func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName stri
 	a.cloud.sortCol, a.cloud.sortDesc = cfg.CloudSortCol, cfg.CloudSortDesc
 	if dir := strings.TrimSpace(cfg.LocalStartDir); dir != "" {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
-			a.local.cwd = strings.TrimPrefix(dir, "/")
+			a.local.cwd = toLocalVPath(dir)
 		} else {
 			logf("启动目录无效，用主目录: %s", dir)
 		}
@@ -506,7 +511,7 @@ func (a *App) saveMCPSettings() {
 	// 启动目录立即生效：目录存在才切，并清空选择回到顶部
 	if dir := a.cfg.LocalStartDir; dir != "" {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
-			a.navigatePane(a.local, strings.TrimPrefix(dir, "/"))
+			a.navigatePane(a.local, toLocalVPath(dir))
 		}
 	}
 	a.win.Update(func() {})
@@ -530,6 +535,8 @@ func mustHome() string {
 	return h
 }
 
+// parentDir 取 vpath 的上级目录。Windows 下 vpath 是 "C:/x" 形式：
+// LastIndex("C:/x","/") 返回 2，得到 "C:"；"C:" 没有斜杠，返回 "."。
 func parentDir(p string) string {
 	if i := strings.LastIndex(p, "/"); i >= 0 {
 		if i == 0 {
@@ -540,12 +547,52 @@ func parentDir(p string) string {
 	return "."
 }
 
+// windowsVPath 把 Windows 绝对路径转成本地栏 vpath（slash 形式的绝对
+// 路径，如 C:/Users/x）。本地栏 vpath 全程用 slash 分隔（与云端一致，
+// 拼接/前缀/parentDir 逻辑复用），仅在 localPath 出口换回平台分隔符。
+func windowsVPath(p string) string {
+	return strings.ReplaceAll(p, `\`, "/")
+}
+
+// toLocalPath 把本地栏 vpath 转回真实文件系统路径（与 localPath 成对，
+// 供 vpath 与绝对路径互转的入口用）。
+func toLocalVPath(p string) string {
+	if localGOOS == "windows" {
+		return windowsVPath(p)
+	}
+	return strings.TrimPrefix(p, "/")
+}
+
 // localPath 把本地栏 vpath 转回真实文件系统路径。
+//   - macOS/Linux：vpath 是去掉前导 / 的绝对路径，出口补回。
+//   - Windows：vpath 是 slash 形式的绝对路径（C:/Users/x），原样返回——
+//     Windows API 接受 slash 分隔；加前导 / 会拼出 /C:\... 非法路径
+//     （"volume label syntax is incorrect"）。
 func localPath(vpath string) string {
 	if vpath == "." || vpath == "" {
+		if localGOOS == "windows" {
+			// 根：用户主目录的盘符根（vpath 根目录实际显示主目录，
+			// 这里只在越界回落时用到）
+			return volumeRoot(mustHome())
+		}
 		return "/"
 	}
+	if localGOOS == "windows" {
+		return vpath
+	}
 	return "/" + vpath
+}
+
+// volumeRoot 取 Windows 路径的盘符根（C:\）；其他平台返回 /。
+func volumeRoot(p string) string {
+	if localGOOS != "windows" {
+		return "/"
+	}
+	v := strings.SplitN(windowsVPath(p), "/", 2)[0]
+	if v == "" {
+		return `C:\`
+	}
+	return v + `/`
 }
 
 // ---------- 索引任务 ----------
@@ -1051,9 +1098,9 @@ func (a *App) applySelectOnLoad(p *pane, entries []vfs.Info) {
 }
 
 // toolbar 顶部全局工具栏（作用于选中的一侧；简化：云端操作放云端栏头）。
-// 标题栏隐藏后红绿灯窗口控件叠在本栏左侧（bar.Left），先留出空位，五个
-// 面板入口跟在红绿灯后面；本栏是拖拽区：按住可移动窗口，双击最大化/
-// 还原（DragWindow 自带）。
+// 标题栏隐藏后窗口控件叠在本栏上：macOS 红绿灯在左（bar.Left），Windows
+// 三键在右（bar.Right）——两侧都按需留位，面板入口和"本地 ⇄ 云端"夹在
+// 中间；本栏是拖拽区：按住可移动窗口，双击最大化/还原（DragWindow 自带）。
 func (a *App) toolbar(c *ui.Context) {
 	bar := c.TitleBar()
 	ui.Toolbar(c, func() {
@@ -1079,6 +1126,8 @@ func (a *App) toolbar(c *ui.Context) {
 		t := c.Theme()
 		ui.Icon(c, icons.Cloud).Size(14, 14).TextColor(t.TextMuted)
 		ui.Text(c, "本地 ⇄ 云端").FontSize(12).TextColor(t.TextMuted)
+		// Windows 窗口三键在右上角，给它们留出空间（macOS 上 Right=0）
+		ui.Box(c).Width(bar.Right).Height(16)
 	}).DragWindow()
 }
 
@@ -1186,7 +1235,7 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 				dir = "根目录"
 			}
 			if p.side == "local" {
-				dir = "/" + dir
+				dir = localPath(dir) // Windows 显示 C:/… 实路径，macOS 补前导 /
 			}
 			ui.Icon(c, icons.Folder).Size(12, 12).TextColor(t.TextMuted)
 			ui.Text(c, dir).TextColor(t.TextMuted).SingleLine()

@@ -438,7 +438,7 @@ func (a *App) searchPane(p *pane) {
 // searchLocal 本地栏搜索：带深度与遍历总量上限——从主目录搜会递归
 // 近整个磁盘，期间搜索一直转圈。命中结果仍截断 200 条。
 func searchLocal(dir, q string) []vfs.Info {
-	if dir == "/" {
+	if dir == "/" || dir == "" || strings.HasSuffix(dir, ":") {
 		return nil // 根全盘搜索太大，仅支持进入子目录后搜
 	}
 	const (
@@ -466,8 +466,7 @@ func searchLocal(dir, q string) []vfs.Info {
 			return nil
 		}
 		if strings.Contains(strings.ToLower(info.Name()), strings.ToLower(q)) {
-			vp := strings.TrimPrefix(path, "/")
-			out = append(out, vfs.Info{Path: vp, Name: info.Name(), Size: info.Size(), ModTime: info.ModTime()})
+			out = append(out, vfs.Info{Path: toLocalVPath(path), Name: info.Name(), Size: info.Size(), ModTime: info.ModTime()})
 			if len(out) >= 200 {
 				return filepath.SkipAll
 			}
