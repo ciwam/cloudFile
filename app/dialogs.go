@@ -269,7 +269,7 @@ func (a *App) dialogs(c *ui.Context) {
 						}
 					})
 					a.settingsSection(c, "通用")
-					a.settingsRow(c, "软件更新", "当前版本 "+versionLabel()+"。有新版时下载安装（国内加速镜像，校验签名后替换），重启应用生效。", func() {
+					a.settingsRow(c, "软件更新", "当前版本 "+versionLabel()+"。有新版时打开下载页获取安装包（国内加速检查，手动安装）。", func() {
 						a.updateControls(c)
 					})
 					a.settingsSection(c, "文件")
@@ -353,27 +353,16 @@ func (a *App) dialogs(c *ui.Context) {
 	})
 }
 
-// updateControls 软件更新行的右侧控件：按检查/安装状态切换显示。
+// updateControls 软件更新行的右侧控件：按检查/发现新版状态切换显示。
+// 引导式更新：发现新版给"前往下载"（浏览器打开 Release 页，下载 dmg/zip
+// 手动安装），不做应用内自动安装。
 func (a *App) updateControls(c *ui.Context) {
 	t := c.Theme()
 	switch {
-	case a.upd.done:
-		ui.Text(c, "已安装，重启生效").TextColor(t.Success)
-		if ui.Button(c.Key("update-relaunch"), "重启应用").Clicked() {
-			mygo.App.Relaunch()
-		}
-	case a.upd.installing:
-		if a.upd.progress >= 0 {
-			ui.Textf(c, "下载中 %.0f%%", a.upd.progress*100).TextColor(t.TextMuted)
-		} else {
-			ui.Spinner(c)
-		}
-	case a.upd.available != nil:
-		ui.Textf(c, "新版本 %s", a.upd.available.Version).TextColor(t.Accent)
-		if ui.PrimaryButton(c.Key("update-install"), "下载并安装").Clicked() {
-			a.upd.installing = true
-			a.upd.err = ""
-			a.installUpdate()
+	case a.upd.newVer != "":
+		ui.Textf(c, "新版本 %s", a.upd.newVer).TextColor(t.Accent)
+		if ui.PrimaryButton(c.Key("update-download"), "前往下载").Clicked() {
+			a.openReleasePage()
 		}
 	case a.upd.checking:
 		ui.Spinner(c)
@@ -381,6 +370,7 @@ func (a *App) updateControls(c *ui.Context) {
 		if ui.Button(c.Key("update-check"), "检查更新").Clicked() {
 			a.upd.checking = true
 			a.upd.err = ""
+			a.upd.newVer = ""
 			a.checkForUpdate()
 		}
 	}

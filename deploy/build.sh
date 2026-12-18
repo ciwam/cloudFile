@@ -200,11 +200,10 @@ PYEOF
   echo "  Release id=$rel_id"
 
   echo "==> 上传产物"
-  # Release 资产：macOS dmg 与 Windows zip（人工下载安装用）+ 签名更新档
-  # tar.gz 与清单（应用内检查更新用；tar.gz 解压即 .app，更新器拿它
-  # 原子替换 /Applications 里的旧版）+ 校验和。
-  for f in "$KEEP_DIR"/cloudfile-*.dmg "$KEEP_DIR"/cloudFile-windows-amd64.zip \
-           "$KEEP_DIR"/cloudfile-*.tar.gz "$KEEP_DIR"/update-*.json "$KEEP_DIR"/SHA256SUMS; do
+  # Release 资产只留人工下载安装包：macOS dmg + Windows 绿色版 zip。
+  # 应用内更新是引导式（打开 Release 页让用户下载），tar.gz 更新档与
+  # 清单不进 Release，但 tar.gz 仍留在 dist/（如需恢复自动更新可用）。
+  for f in "$KEEP_DIR"/cloudfile-*.dmg "$KEEP_DIR"/cloudFile-windows-amd64.zip; do
     [[ -f "$f" ]] || continue
     local name
     name=$(basename "$f")
