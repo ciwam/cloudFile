@@ -548,3 +548,35 @@ func TestIncrementalInterruptedNeedsFull(t *testing.T) {
 		t.Fatalf("旧库无 mode 应保守按 full, got %q", mode)
 	}
 }
+
+// TestIncrementalDirFileFlip 目录↔文件类型翻转：Put 覆盖行本身，但旧目录
+// 的子行（parent 指向它）不会被"云端没有"的删除逻辑清掉（该层 cloudSet
+// 只列本层，子行在本层之外）——必须显式级联删，否则子行永久污染搜索。
+func TestIncrementalDirFileFlip(t *testing.T) {
+	f := newFakeFS()
+	t0 := time.Unix(1000, 0)
+	seedTree(f, t0)
+	s := openT(t)
+	ctx := context.Background()
+	var all []vfs.Info
+	f.Walk(ctx, ".", func(i vfs.Info) error { all = append(all, i); return nil })
+	s.SyncAll(ctx, all, nil)
+
+	// 云端把目录 b（含 b/c、b/c/deep.txt）替换为同名文件
+	f.Delete(ctx, "b")
+	f.put("b", 777, false, t0.Add(time.Minute))
+
+	if _, err := s.IncrementalSync(ctx, f, ".", nil); err != nil {
+		t.Fatal(err)
+	}
+	// 级联删发生在差异循环（不计入 Removed），用缓存状态断言
+	if e := getEntry(t, s, "b/c/deep.txt"); e != nil {
+		t.Fatalf("b/c/deep.txt 应随类型翻转级联删除, got %+v", *e)
+	}
+	if e := getEntry(t, s, "b/c"); e != nil {
+		t.Fatalf("b/c 应已删除, got %+v", *e)
+	}
+	if e := getEntry(t, s, "b"); e == nil || e.IsDir || e.Size != 777 {
+		t.Fatalf("b 应为 777 字节文件, got %+v", e)
+	}
+}

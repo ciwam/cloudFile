@@ -430,21 +430,26 @@ func (s *Store) GetAccountFingerprint(ctx context.Context) string {
 
 // ResetForAccount 账号指纹变化时调用：清空全部索引条目与墓碑、写入新
 // 指纹（cred.* 凭据行在 meta 表，不受影响）。同指纹为 no-op 返回 false。
+// 从未记录过指纹（老版本升级首启）：库由旧版创建，账号未变，直接采纳
+// 当前指纹不清缓存——否则所有升级用户的索引被无谓清掉重建。
 func (s *Store) ResetForAccount(ctx context.Context, fingerprint string) (bool, error) {
-	if s.GetAccountFingerprint(ctx) == fingerprint {
+	stored := s.GetAccountFingerprint(ctx)
+	if stored == fingerprint {
 		return false, nil
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM entries; DELETE FROM tombstones;`); err != nil {
-		return false, err
-	}
-	// 索引状态一并清掉：LastIndexed 归零让启动流程判定"需要全量索引"
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM meta WHERE key LIKE 'index%' OR key = 'entry_count'`); err != nil {
-		return false, err
+	if stored != "" {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM entries; DELETE FROM tombstones;`); err != nil {
+			return false, err
+		}
+		// 索引状态一并清掉：LastIndexed 归零让启动流程判定"需要全量索引"
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM meta WHERE key LIKE 'index%' OR key = 'entry_count'`); err != nil {
+			return false, err
+		}
 	}
 	if err := s.setMeta(ctx, accountKey, fingerprint); err != nil {
 		return false, err
 	}
-	return true, nil
+	return stored != "", nil
 }
 
 // SetMeta 写入键值元数据（索引状态、加密凭据等）。

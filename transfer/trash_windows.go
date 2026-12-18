@@ -36,15 +36,9 @@ func trash(path string) error {
 		fofNoErrorUI = 0x400
 	)
 
-	// SHFILEOPSTRUCTW，按 MS 文档布局（指针对齐）：
-	//   hwnd         uintptr
-	//   wFunc        uint32 (+4 padding)
-	//   pFrom        *uint16
-	//   pTo          *uint16
-	//   fFlags       uint16 (+6 padding)
-	//   fAnyOperationsAborted int32 (+4 padding)
-	//   hNameMappings         uintptr
-	//   lpszProgressTitle     uintptr
+	// Win64 布局（MS 文档）：hwnd@0, wFunc@8, pFrom@16, pTo@24,
+	// fFlags@32(WORD), fAnyOperationsAborted@36(BOOL, 紧跟无填充),
+	// hNameMappings@40, lpszProgressTitle@48, size=56。
 	type shFileOpStructW struct {
 		hwnd                  uintptr
 		wFunc                 uint32
@@ -52,7 +46,7 @@ func trash(path string) error {
 		pFrom                 *uint16
 		pTo                   *uint16
 		fFlags                uint16
-		_                     [3]uint16
+		_                     uint16
 		fAnyOperationsAborted int32
 		_                     int32
 		hNameMappings         uintptr

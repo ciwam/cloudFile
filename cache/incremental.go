@@ -74,12 +74,19 @@ func (s *Store) IncrementalSync(ctx context.Context, fs vfs.FS, root string, pro
 		for _, c := range cached {
 			cachedSet[c.Path] = c
 		}
-		// 本层差异：云端有的写进缓存（墓碑内的新条目可能是删后重建，直接写）
+		// 本层差异：云端有的写进缓存（墓碑内的新条目可能是删后重建，直接写）。
+		// 目录↔文件类型翻转时先级联删旧子树——Put 只覆盖该行，子行残留会
+		// 永久污染搜索结果（SyncAll 全快照无此问题，增量必须自己清）。
 		for _, e := range cloud {
 			c, ok := cachedSet[e.Path]
 			if ok && c.Size == e.Size && c.ETag == e.ETag && c.IsDir == e.IsDir &&
 				c.ModTime.Unix() == e.ModTime.Unix() {
 				continue
+			}
+			if ok && c.IsDir != e.IsDir {
+				if err := s.Delete(ctx, e.Path); err != nil {
+					return err
+				}
 			}
 			if err := s.Put(ctx, e); err != nil {
 				return err

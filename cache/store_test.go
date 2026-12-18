@@ -330,16 +330,14 @@ func TestResetForAccount(t *testing.T) {
 	seed(t, s)
 	ctx := context.Background()
 
-	// 首次记录指纹：清库+写指纹
+	// 首次记录指纹（老版本升级首启）：采纳当前指纹、不清库——否则升级
+	// 用户的有效索引被无谓清掉重建
 	reset, err := s.ResetForAccount(ctx, "fp1")
-	if err != nil || !reset {
-		t.Fatalf("首次应 reset=true, got %v err=%v", reset, err)
+	if err != nil || reset {
+		t.Fatalf("首次应采纳指纹 reset=false, got %v err=%v", reset, err)
 	}
-	if n := len(must(t, s, ".")); n != 0 {
-		t.Fatalf("换账号后条目应清空, got %d", n)
-	}
-	if !s.LastIndexed(ctx).IsZero() {
-		t.Fatal("换账号后 LastIndexed 应归零")
+	if n := len(must(t, s, ".")); n == 0 {
+		t.Fatal("首次采纳指纹不应清条目")
 	}
 	// 凭据行（cred.*）保留
 	if err := s.SetMeta(ctx, "cred.password", "enc"); err != nil {
@@ -349,12 +347,13 @@ func TestResetForAccount(t *testing.T) {
 	if err := s.Put(ctx, vfs.Info{Path: "keep", Name: "keep"}); err != nil {
 		t.Fatal(err)
 	}
+	beforeKeep := len(must(t, s, "."))
 	reset, err = s.ResetForAccount(ctx, "fp1")
 	if err != nil || reset {
 		t.Fatalf("同指纹应 no-op, got %v err=%v", reset, err)
 	}
-	if len(must(t, s, ".")) != 1 {
-		t.Fatal("同指纹不应清条目")
+	if n := len(must(t, s, ".")); n != beforeKeep {
+		t.Fatalf("同指纹不应清条目, got %d", n)
 	}
 	// 换指纹：再清空，cred 保留
 	if v, _ := s.GetMeta(ctx, "cred.password"); v != "enc" {
