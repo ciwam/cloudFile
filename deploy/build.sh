@@ -90,7 +90,7 @@ case "${1:-}" in
   clean) clean_go_cache; rm -rf "$BUILD_DIR" .mygo; echo "==> 已清理" ;;
   *)
     echo "用法: $0 {pack|run|clean}"
-    echo "  pack  构建打包，清理缓存，只保留 dmg"
+    echo "  pack  构建打包（macOS + Windows），清理缓存，成品留 dist/"
     echo "  run   构建运行（直接打开窗口测试），退出后清理"
     echo "  clean 仅清理缓存与产物"
     exit 1
