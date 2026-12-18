@@ -1134,9 +1134,16 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 			// 曾写成 "query != "" && !searching" 的持续条件——搜索完成
 			// （searching 复位）后每帧都重新触发同一 query，无限重搜刷日志。
 			// 搜索期间用户又改关键词的重搜由 searchPane 内部的过期检查负责。
+			// 清空关键词不触发搜索（query 为空显示目录列表而非搜索结果）。
 			if ui.SearchField(c, &p.query).Placeholder(searchPlaceholder(p.side)).Grow(1).Changed() {
-				p.searching = true
-				a.searchPane(p)
+				if p.query == "" {
+					// 清空关键词：复位搜索状态，显示目录列表
+					p.searching = false
+					p.results = nil
+				} else {
+					p.searching = true
+					a.searchPane(p)
+				}
 			}
 		})
 		// 路径与项目数行（搜索框下，文件区上）
