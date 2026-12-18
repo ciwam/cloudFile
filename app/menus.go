@@ -330,3 +330,49 @@ func (a *App) renamePath() string {
 }
 
 // infoRow 详细信息对话框里的键值行。
+
+// renameSelected 对最近操作栏的选中项发起就地重命名（F2）。
+func (a *App) renameSelected() {
+	p := a.lastPanePtr()
+	if es := p.chosenEntries(p.entries); len(es) == 1 {
+		a.renameMode, a.renameSide, a.renameName = true, p.side, es[0].Name
+	}
+}
+
+// trashSelected 把最近操作栏的选中项移入废纸篓（Backspace/Delete），
+// 走与右键菜单相同的确认路径。
+func (a *App) trashSelected() {
+	p := a.lastPanePtr()
+	es := p.chosenEntries(p.entries)
+	if len(es) == 0 {
+		return
+	}
+	if p.side == "local" {
+		if a.cfg.ConfirmDelete {
+			a.deleteLocalPaths = append([]vfs.Info{}, es...)
+			a.confirmDeleteLocal = true
+			return
+		}
+		a.trashLocalEntries(es)
+		return
+	}
+	// 云端删除即永久丢失，必须确认
+	a.deleteCloudPaths = append([]vfs.Info{}, es...)
+	a.confirmDeleteCloud = true
+}
+
+// lastPanePtr 最近操作栏的指针（键盘操作的作用目标）。
+func (a *App) lastPanePtr() *pane {
+	if a.lastPane == "cloud" {
+		return a.cloud
+	}
+	return a.local
+}
+
+// emptyHint 空目录的引导文案。
+func emptyHint(side string) string {
+	if side == "cloud" {
+		return "此目录为空——从左侧拖入文件或从 Finder 拖入即可上传"
+	}
+	return "此目录为空——从右侧拖入云端文件即可下载"
+}

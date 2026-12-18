@@ -148,7 +148,7 @@ const logMaxLines = 500
 // 已删文件的残留早清掉早好（期间重进目录会看到不存在的文件）；新增方向
 
 func New(fs vfs.FS, store *cache.Store) *App {
-	a := &App{fs: fs, store: store, tq: transfer.NewQueue(), panelHeight: 190}
+	a := &App{fs: fs, store: store, tq: transfer.NewQueue(), panelHeight: 190, lastPane: "local"}
 	a.local = &pane{side: "local", cwd: strings.TrimPrefix(mustHome(), "/"), selected: -1}
 	a.cloud = &pane{side: "cloud", cwd: ".", selected: -1}
 	return a
@@ -942,6 +942,26 @@ func (a *App) view(c *ui.Context) {
 	if c.Shortcut(0, ui.KeyRight) {
 		a.stepDir(1)
 	}
+	// Finder 标配键盘操作：F2 重命名、Backspace/Delete 删除、Cmd+F 搜索
+	if c.Shortcut(0, ui.KeyF2) {
+		a.renameSelected()
+	}
+	if (c.Shortcut(0, ui.KeyDelete) || c.Shortcut(0, ui.KeyBackspace)) && !c.FocusTakesText() {
+		a.trashSelected()
+	}
+	if c.Shortcut(ui.Super, ui.KeyF) {
+		a.lastPanePtr().searchFocus.Focus(c)
+	}
+	// Escape：焦点在搜索框时清空并复位搜索（与搜索框内建 Escape 一致的
+	// 体验）；无预览/对话框时收起底部面板
+	if c.Shortcut(0, ui.KeyEscape) && !c.FocusTakesText() {
+		p := a.lastPanePtr()
+		if p.query != "" {
+			p.query = ""
+			p.searching = false
+			p.results = nil
+		}
+	}
 	// Cmd+M 最小化窗口（隐藏标题栏后系统默认快捷键仍由系统处理，这里
 	// 兜底以防自绘工具栏抢焦点后失效）；Cmd+, 打开设置（macOS 惯例）
 	if c.Shortcut(ui.Super, ui.KeyM) {
@@ -1106,6 +1126,10 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 	t := c.Theme()
 	col := ui.Column(c).Grow(1).Fill().MinWidth(360).MinHeight(0).Border(1, t.Border)
 	a.setupDrop(c, p, col)
+	// 当前操作栏的视觉标记：边框高亮为主题色（上下键/空格作用于此栏）
+	if a.lastPane == p.side {
+		col.Border(1.5, t.Accent)
+	}
 	col.Children(func() {
 		// 栏头
 		ui.Row(c).Padding(8, 12).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -1135,7 +1159,8 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 			// （searching 复位）后每帧都重新触发同一 query，无限重搜刷日志。
 			// 搜索期间用户又改关键词的重搜由 searchPane 内部的过期检查负责。
 			// 清空关键词不触发搜索（query 为空显示目录列表而非搜索结果）。
-			if ui.SearchField(c, &p.query).Placeholder(searchPlaceholder(p.side)).Grow(1).Changed() {
+			sf := ui.SearchField(c, &p.query).Placeholder(searchPlaceholder(p.side)).Grow(1).Bind(&p.searchFocus)
+			if sf.Changed() {
 				if p.query == "" {
 					// 清空关键词：复位搜索状态，显示目录列表
 					p.searching = false
@@ -1368,7 +1393,16 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 		if cell.RowDoubleClicked() {
 			openRow = row
 		}
-	}).Grow(1).Fill().MinHeight(0)
+	}).Grow(1).Fill().MinHeight(0).Children(func() {
+		// 空目录引导：云端口提示拖拽上传，本地端提示右键/拖入
+		if n == 0 && p.loadErr == "" && p.query == "" && !p.loading {
+			t := c.Theme()
+			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
+				ui.Icon(c, icons.Folder).Size(40, 40).TextColor(t.TextMuted)
+				ui.Text(c, emptyHint(p.side)).TextColor(t.TextMuted)
+			})
+		}
+	})
 	if rowClicked {
 		// 鼠标点击行：把键盘焦点移到本栏表格——上下键动的是焦点所在的
 		// 表格，点击不转移焦点的话，之前聚焦在另一栏时按方向键会移动另

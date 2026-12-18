@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/transfer"
+	"github.com/egoist/mygo/ui"
 	"github.com/wangs/cloudFile/temp"
 	"github.com/wangs/cloudFile/vfs"
 )
@@ -25,7 +25,7 @@ type pane struct {
 	entries   []vfs.Info
 	loading   bool
 	loadErr   string
-	stale     bool // 云端校验失败：正在显示缓存数据（可能与云端不同步）
+	stale     bool   // 云端校验失败：正在显示缓存数据（可能与云端不同步）
 	query     string // 本栏搜索词
 	results   []vfs.Info
 	searching bool
@@ -41,6 +41,9 @@ type pane struct {
 	// ListState，每帧新建会把列表当成"刚换的新列表"，用户滚动被丢弃
 	// （表现为触控板滑动无效、画面回弹）。导航到新目录时置 nil 重建。
 	tableState *ui.ListState
+
+	// searchFocus 搜索框的持久句柄（Cmd+F 聚焦用）。
+	searchFocus ui.Handle
 
 	// selectOnLoad 目录加载完成后要选中的条目路径（左右键导航的选中
 	// 恢复）：空串选第一项，"-"不选。排序后在 paneFiles 里应用。
@@ -439,7 +442,7 @@ func searchLocal(dir, q string) []vfs.Info {
 		return nil // 根全盘搜索太大，仅支持进入子目录后搜
 	}
 	const (
-		maxDepth   = 8   // 目录层级上限（相对起始目录）
+		maxDepth   = 8    // 目录层级上限（相对起始目录）
 		maxScanned = 5000 // 最多扫过的条目数，防巨目录
 	)
 	baseDepth := strings.Count(dir, "/")
