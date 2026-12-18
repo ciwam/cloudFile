@@ -1138,10 +1138,6 @@ func (a *App) paneView(c *ui.Context, p *pane, title string, icon *ui.SVG) {
 	t := c.Theme()
 	col := ui.Column(c).Grow(1).Fill().MinWidth(360).MinHeight(0).Border(1, t.Border)
 	a.setupDrop(c, p, col)
-	// 当前操作栏的视觉标记：边框高亮为主题色（上下键/空格作用于此栏）
-	if a.lastPane == p.side {
-		col.Border(1.5, t.Accent)
-	}
 	col.Children(func() {
 		// 栏头
 		ui.Row(c).Padding(8, 12).Gap(8).AlignItems(ui.Center).Children(func() {
