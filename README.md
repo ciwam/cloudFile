@@ -9,7 +9,7 @@
 ```sh
 go build ./...                 # 编译
 go run ./cmd/cloudfile         # 运行
-deploy/build.sh pack           # 打包 .app + .dmg（清缓存，只留 dmg 到 dist/）
+deploy/build.sh pack           # 打包 macOS .app/.dmg + Windows 绿色版 exe（清缓存，成品到 dist/）
 deploy/build.sh run            # 开发模式直接打开窗口测试
 ```
 
