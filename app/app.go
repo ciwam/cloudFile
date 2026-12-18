@@ -1408,6 +1408,10 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 			p.tableState.Choose(-1)
 		}
 		a.lastPane = p.side
+		// 预览跟着选中走：选中清空后预览的上下键会静默失效，直接关掉
+		if a.preview.open && a.preview.side == p.side {
+			a.closePreview()
+		}
 	}
 	if sel != p.selected {
 		p.selected = sel
