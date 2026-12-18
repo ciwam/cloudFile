@@ -41,29 +41,35 @@ BUILD_DIR="build"
 KEEP_DIR="dist"   # 成品保留处（在 build 外，不被清理）
 GH_REPO="ciwam/cloudFile"
 
-# gh_api 用 git credential 里的 GitHub 令牌调 API（无 gh CLI 依赖）。
-# 用法: gh_api GET repos/owner/repo/releases ；POST 数据从 stdin 读。
-gh_api() {
-  local method="$1" path="$2"
-  local tok
-  tok=$(git credential fill <<EOF 2>/dev/null
+# gh_token 取 git credential 里的 GitHub 令牌（无 gh CLI 依赖）。
+# 一次性取到全局 GH_TOKEN，避免在 while 循环/管道里反复调 credential。
+gh_token() {
+  local out
+  out=$(git credential fill 2>/dev/null <<'CREDEOF'
 protocol=https
 host=github.com
 
-EOF
+CREDEOF
 )
-  tok=$(printf '%s' "$tok" | sed -n 's/^password=//p')
-  if [[ -z "$tok" ]]; then
+  GH_TOKEN=$(printf '%s' "$out" | /usr/bin/sed -n 's/^password=//p')
+  if [[ -z "$GH_TOKEN" ]]; then
     echo "错误：git credential 里没有 GitHub 令牌（gh auth login 或 git push 过一次即可）" >&2
     return 1
   fi
+}
+
+# gh_api 用令牌调 GitHub API。用法: gh_api GET repos/owner/repo/releases ；
+# POST/DELETE 时请求体从 stdin 读。参数名不能用 path（zsh 里 path 是
+# 绑定 PATH 的特殊数组，赋值会清空 PATH，curl 就找不到了）。
+gh_api() {
+  local method="$1" api_path="$2"
   local extra=()
   if [[ "$method" != GET ]]; then
     extra=(-H "Content-Type: application/json" -d @-)
   fi
-  curl -sS -X "$method" -H "Authorization: Bearer $tok" \
+  curl -sS -X "$method" -H "Authorization: Bearer $GH_TOKEN" \
     -H "Accept: application/vnd.github+json" "${extra[@]}" \
-    "https://api.github.com/$path"
+    "https://api.github.com/$api_path"
 }
 
 clean_go_cache() {
@@ -112,6 +118,8 @@ do_release() {
   local tag="v$version"
   echo "==> 发布 $tag 到 github.com/$GH_REPO"
 
+  gh_token
+
   do_pack
 
   echo "==> 删除旧 Release 与旧 tag（只保留一个）"
@@ -131,9 +139,9 @@ for r in rels:
     gh_api DELETE "repos/$GH_REPO/releases/$rid" </dev/null >/dev/null || echo "  （删除失败，继续）"
   done
   # 删旧 tag（远端引用；tag 对象随 release 删除一并清理）
-  git ls-remote --tags origin "refs/tags/*" | awk '{print $2}' | grep -v '\^{}' | while read -r ref; do
+  git ls-remote --tags github "refs/tags/*" | awk '{print $2}' | grep -v '\^{}' | while read -r ref; do
     echo "  删除远端 tag ${ref#refs/tags/}"
-    git push origin --delete "${ref#refs/tags/}" 2>/dev/null || echo "  （无权限或已删）"
+    git push github --delete "${ref#refs/tags/}" 2>/dev/null || echo "  （无权限或已删）"
   done
   fi
 
@@ -178,19 +186,11 @@ PYEOF
     echo "  上传 $name ($(du -h "$f" | cut -f1))"
     local up_url
     up_url=$(printf '%s' "$created" | python3 -c "import json,sys; print(json.load(sys.stdin)['upload_url'].split('{')[0])")
-    local tok
-    tok=$(git credential fill <<EOF 2>/dev/null
-protocol=https
-host=github.com
-
-EOF
-)
-    tok=$(printf '%s' "$tok" | sed -n 's/^password=//p')
     local ctype="application/octet-stream"
     [[ "$name" == *.json ]] && ctype="application/json"
     local code
     code=$(curl -sS -o /tmp/cf-upload-resp.json -w "%{http_code}" \
-      -X POST -H "Authorization: Bearer $tok" -H "Content-Type: $ctype" \
+      -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: $ctype" \
       --data-binary "@$f" \
       "$up_url?name=$name")
     if [[ "$code" != 201 ]]; then
