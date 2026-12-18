@@ -683,11 +683,14 @@ func (a *App) startIncrJob() {
 // 视图。可从任意 goroutine 调用（prologue 的状态写入走 win.Update 到主
 // 线程；主线程调用点同步执行 win.Update 即当前帧生效）。
 func (a *App) startIndexJob() {
-	if a.idxRunning {
-		return
-	}
 	ctx, cancel := context.WithCancel(context.Background())
+	started := false
+	// 检查与置位同帧原子：回退调用（go 起 goroutine）与主线程的时序不再
+	// 影响"是否启动"——FIFO 保证回退的清标志先于本 prologue 执行。
 	a.win.Update(func() {
+		if a.idxRunning {
+			return
+		}
 		a.idxRunning = true
 		a.idxCancel = cancel
 		a.idxNeedStop = false
@@ -695,7 +698,12 @@ func (a *App) startIndexJob() {
 		a.idxTotal = 0
 		a.idxDone = 0
 		_ = a.store.StartIndexing(context.Background(), "full")
+		started = true
 	})
+	if !started {
+		cancel()
+		return
+	}
 	a.Safego("startIndexJob", func() {
 		defer cancel()
 		// 进度节流：十万级条目逐条 win.Update 会把主线程消息队列灌满，
@@ -716,6 +724,14 @@ func (a *App) startIndexJob() {
 			return nil
 		})
 		if err != nil {
+			a.win.Update(func() { a.idxJobDone(err) })
+			return
+		}
+		// 骤降防护：旧缓存条目较多而新快照骤减（<10%），大概率是限流静默
+		// 空/截断响应穿透了 Walk 的多重校验——采信会把整棵树从缓存删光。
+		// 拒绝本次同步并报错，保留旧缓存等下次重试。
+		if old, cerr := a.store.Count(ctx); cerr == nil && old > 100 && len(items)*10 < old {
+			err = fmt.Errorf("新快照仅 %d 项，远少于缓存 %d 项——疑似云端限流返回不完整数据，已保留旧索引；请稍后重试或手动重建", len(items), old)
 			a.win.Update(func() { a.idxJobDone(err) })
 			return
 		}
