@@ -113,12 +113,13 @@ build_version() {
   print -r -- "$base.$(date +%Y%m%d%H%M%S)"
 }
 
+# do_pack [version] 打包。版本号由调用方传入（release 里与 tag 同源，
+# 独立 pack 时才现取时间戳）——否则两次调用跨秒，tag 与产物差 1 秒。
 do_pack() {
   echo "==> 构建打包开始"
   clean_go_cache
 
-  local version
-  version=$(build_version)
+  local version="${1:-$(build_version)}"
   echo "==> 版本 $version（打包时刻时间戳）"
 
   echo "==> mygo build（macOS .app/.dmg + Windows exe + 签名更新档）"
@@ -144,7 +145,7 @@ do_release() {
 
   gh_token
 
-  do_pack
+  do_pack "$version"
 
   echo "==> 删除旧 Release 与旧 tag（只保留一个）"
   if [[ "${SKIP_DELETE:-}" == "1" ]]; then

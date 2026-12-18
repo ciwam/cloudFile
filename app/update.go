@@ -5,11 +5,9 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"runtime"
 	"strings"
 	"time"
 
@@ -45,69 +43,63 @@ const perRequestTimeout = 6 * time.Second
 // checkTimeout 整个检查的总预算：镜像列表可能逐个试，给足轮转余量。
 const checkTimeout = 30 * time.Second
 
-// updateSource 实现 mygo.UpdateSource：Manifest 读最新 release 的
-// update-<platform>.json（多镜像轮转，免 API 配额），Open 下载文件。
+// updateSource 更新检查：探测 GitHub 最新 release 的版本号（多镜像轮转，
+// 免 API 配额）。
 type updateSource struct {
 	client *http.Client
 }
 
-// manifestName 各平台的更新清单名（与 mygo build 产出一致）。
-func manifestName() string {
-	arch := runtime.GOARCH
-	return "update-" + runtime.GOOS + "-" + arch + ".json"
-}
-
-// releaseAPI 最新 release 元数据（兜底：直链 404/失效时拿资产列表）。
-const releaseAPI = "https://api.github.com/repos/" + updateRepo + "/releases/latest"
-
-func (s *updateSource) Manifest(ctx context.Context, prereleases bool) (io.ReadCloser, error) {
-	// 首选 releases/latest/download/<清单> 直链（经镜像，无需 API 配额，
-	// 共享出口 IP 被 GitHub API 限流时也能用）；失败再走 API 拿完整
-	// release 信息（能报告版本号与"没有发布过"这类友好错误）。
-	name := manifestName()
-	latest := "https://github.com/" + updateRepo + "/releases/latest/download/" + name
-	if rc, err := s.Open(ctx, latest); err == nil {
-		return rc, nil
-	}
-	rc, err := s.get(ctx, releaseAPI)
-	if err != nil {
-		return nil, fmt.Errorf("检查更新失败（网络不通或被限流）: %w", err)
-	}
-	defer rc.Close()
-	var rel struct {
-		TagName string `json:"tag_name"`
-		Assets  []struct {
-			Name       string `json:"name"`
-			BrowserURL string `json:"browser_download_url"`
-		} `json:"assets"`
-	}
-	if err := json.NewDecoder(io.LimitReader(rc, 1<<20)).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("解析更新信息失败: %w", err)
-	}
-	for _, a := range rel.Assets {
-		if a.Name != name {
-			continue
-		}
-		return s.Open(ctx, a.BrowserURL)
-	}
-	return nil, fmt.Errorf("最新发布 %s 没有当前平台（%s）的更新包", rel.TagName, name)
-}
-
-// Open 下载文件（清单或更新档）：依次试镜像，都失败再官方直连。
-func (s *updateSource) Open(ctx context.Context, url string) (io.ReadCloser, error) {
+// latestVersion 探测 GitHub 上最新 release 的版本号，不走 API（共享出口
+// IP 常被限流）：请求 releases/latest（会 302 到 /tag/v<版本>），经镜像
+// 轮转，从重定向 Location 提取 tag。HEAD 不落下载体，开销极小。
+func (s *updateSource) latestVersion(ctx context.Context) (string, error) {
+	latest := "https://github.com/" + updateRepo + "/releases/latest"
 	var lastErr error
 	for _, m := range updateMirrors {
-		u := url
+		u := latest
 		if m != "" {
-			u = m + url
+			u = m + latest
 		}
-		rc, err := s.get(ctx, u)
+		tag, err := s.probeRedirect(ctx, u)
 		if err == nil {
-			return rc, nil
+			return tag, nil
 		}
 		lastErr = err
 	}
-	return nil, lastErr
+	return "", lastErr
+}
+
+// probeRedirect 请求 url，返回 302 Location 里 /tag/<tag> 的 tag 部分。
+func (s *updateSource) probeRedirect(ctx context.Context, url string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, perRequestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, url, nil)
+	if err != nil {
+		return "", err
+	}
+	// 不自动跟随重定向（默认 Client 会跟到 200 终态页，读不到官方
+	// Location）；镜像对 302 的处理不一，有的原样透传官方 Location，
+	// 有的改写——都含 /tag/<版本>
+	c := *s.client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return "", fmt.Errorf("%s: 无重定向（%s）", url, resp.Status)
+	}
+	// Location 形如 .../releases/tag/v0.1.20261219005656（或镜像改写过的
+	// 等价路径），取最后一段
+	if i := strings.LastIndex(loc, "/tag/"); i >= 0 {
+		tag := strings.TrimPrefix(loc[i+5:], "/")
+		return tag, nil
+	}
+	return "", fmt.Errorf("%s: 重定向不含 tag（%s）", url, loc)
 }
 
 func (s *updateSource) get(ctx context.Context, url string) (io.ReadCloser, error) {
@@ -132,10 +124,10 @@ func (s *updateSource) get(ctx context.Context, url string) (io.ReadCloser, erro
 
 // updateState 更新检查的 UI 状态（主线程读写，win.Update 写回）。
 type updateState struct {
-	checking  bool
-	err       string // 检查失败信息
-	newVer    string // 发现的新版本号（空=已最新）
-	notes     string // 新版说明
+	checking bool
+	err      string // 检查失败信息
+	newVer   string // 发现的新版本号（空=已最新）
+	notes    string // 新版说明
 }
 
 // checkForUpdate 检查更新（后台 goroutine 调用）。结果经 win.Update 写回。
@@ -162,31 +154,46 @@ func (a *App) checkForUpdate() {
 	})
 }
 
-// checkVersion 解析更新清单，返回比当前版本新的 (版本号, 说明)。
-// 当前已是最新返回 ("", "")。
+// checkVersion 探测最新 release 的版本号，比当前新则返回 (版本号, "")。
+// 当前已是最新返回 ("", "")。时间戳版本单调递增，去掉共同前缀后比数字段。
 func (s *updateSource) checkVersion(ctx context.Context) (ver, notes string, err error) {
-	rc, err := s.Manifest(ctx, false)
+	tag, err := s.latestVersion(ctx)
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("检查更新失败（网络不通或被限流）: %w", err)
 	}
-	defer rc.Close()
-	var m struct {
-		Version string `json:"version"`
-		Notes   string `json:"notes"`
-	}
-	if err := json.NewDecoder(io.LimitReader(rc, 1<<20)).Decode(&m); err != nil {
-		return "", "", fmt.Errorf("解析更新清单失败: %w", err)
-	}
+	ver = strings.TrimPrefix(tag, "v")
 	cur := mygo.App.Version()
-	if m.Version == "" || m.Version == cur {
+	if ver == "" || ver == cur {
 		return "", "", nil
 	}
-	// 清单版本须比当前新（时间戳版本单调递增，直接比字符串够用：
-	// 前缀 0.1. 相同，纯数字段长者更新）
-	if m.Version != cur && len(m.Version) != len(cur) {
-		logf("[更新] 清单版本 %s vs 当前 %s", m.Version, cur)
+	if compareVersion(ver, cur) <= 0 {
+		logf("[更新] 最新 %s 不高于当前 %s，已是最新", ver, cur)
+		return "", "", nil
 	}
-	return m.Version, m.Notes, nil
+	return ver, "", nil
+}
+
+// compareVersion 比较 0.1.<时间戳> 形式的版本号：按 '.' 分段逐段比数字，
+// 段数少的前缀对齐 0。时间戳段 13 位纯数字，int64 足够。
+func compareVersion(a, b string) int {
+	as := strings.Split(a, ".")
+	bs := strings.Split(b, ".")
+	for i := 0; i < len(as) || i < len(bs); i++ {
+		av, bv := 0, 0
+		if i < len(as) {
+			fmt.Sscanf(as[i], "%d", &av)
+		}
+		if i < len(bs) {
+			fmt.Sscanf(bs[i], "%d", &bv)
+		}
+		if av != bv {
+			if av > bv {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
 }
 
 // openReleasePage 用浏览器打开 Release 页下载新版。
