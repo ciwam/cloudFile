@@ -1394,12 +1394,17 @@ func (a *App) paneFilesTable(c *ui.Context, p *pane, entries []vfs.Info, n int, 
 			openRow = row
 		}
 	}).Grow(1).Fill().MinHeight(0).Children(func() {
-		// 空目录引导：云端口提示拖拽上传，本地端提示右键/拖入
-		if n == 0 && p.loadErr == "" && p.query == "" && !p.loading {
+		// 空状态引导：空目录提示拖拽上传/下载；搜索无结果提示换关键词
+		if n == 0 && p.loadErr == "" && !p.loading {
 			t := c.Theme()
 			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
-				ui.Icon(c, icons.Folder).Size(40, 40).TextColor(t.TextMuted)
-				ui.Text(c, emptyHint(p.side)).TextColor(t.TextMuted)
+				if p.query != "" {
+					ui.Icon(c, icons.File).Size(40, 40).TextColor(t.TextMuted)
+					ui.Textf(c, "没有匹配 %q 的文件", p.query).TextColor(t.TextMuted)
+				} else {
+					ui.Icon(c, icons.Folder).Size(40, 40).TextColor(t.TextMuted)
+					ui.Text(c, emptyHint(p.side)).TextColor(t.TextMuted)
+				}
 			})
 		}
 	})
