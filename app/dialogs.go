@@ -395,6 +395,18 @@ func (a *App) applyReconnect() {
 		a.cloud.loadErr = "服务器、账号、密码都不能为空"
 		return
 	}
+	// 索引运行中重连：ResetForAccount 清库与运行中的写入交错会让缓存
+	// 混入两账号的数据——先停索引并等它收尾（上限 5 秒）再换。
+	if a.idxRunning {
+		a.stopIndexJob()
+		for i := 0; i < 100 && a.idxRunning; i++ {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if a.idxRunning {
+			a.cloud.loadErr = "正在停止索引，请稍后重试重连"
+			return
+		}
+	}
 	fs := webdav.New(webdav.Config{BaseURL: server, Username: user, Password: a.reconPwd})
 	// 连通性校验：列根目录，失败不换（旧凭据还在用）
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
