@@ -542,14 +542,38 @@ func (f *FS) infinityTruncated(ctx context.Context, root string, items []vfs.Inf
 	if len(dirs) == 0 {
 		return false // 没有目录可抽查
 	}
-	// 按路径深度降序取最深的几支（截断倾向丢尾部/深层）
+	// 抽样两类（截断可能丢深层也可能丢浅层分支）：路径最深的几个 +
+	// 根的直接子目录（depth==root 深度+1）。
 	sort.Slice(dirs, func(i, j int) bool {
 		return strings.Count(dirs[i].Path, "/") > strings.Count(dirs[j].Path, "/")
 	})
 	const sample = 3
+	var picks []vfs.Info
 	if len(dirs) > sample {
-		dirs = dirs[:sample]
+		picks = append(picks, dirs[:sample]...)
+	} else {
+		picks = append(picks, dirs...)
 	}
+	rootDepth := strings.Count(strings.Trim(root, "/"), "/")
+	var shallow []vfs.Info
+	for _, d := range dirs {
+		if strings.Count(d.Path, "/") == rootDepth+1 {
+			shallow = append(shallow, d)
+			if len(shallow) >= sample {
+				break
+			}
+		}
+	}
+	picks = append(picks, shallow...)
+	seen := map[string]bool{}
+	var uniq []vfs.Info
+	for _, d := range picks {
+		if !seen[d.Path] {
+			seen[d.Path] = true
+			uniq = append(uniq, d)
+		}
+	}
+	dirs = uniq
 	for _, d := range dirs {
 		children, err := f.List(ctx, d.Path)
 		if err != nil {
@@ -853,6 +877,9 @@ func (f *FS) Rename(ctx context.Context, oldPath, newPath string) error {
 	// 端原子拒绝，此处误判最多让错误信息更友好
 	if _, err := f.Stat(ctx, newPath); err == nil {
 		return vfs.ErrExist
+	}
+	if err := f.rl.wait(ctx); err != nil {
+		return err
 	}
 	req, err := f.newReq(ctx, "MOVE", f.url(oldPath), nil)
 	if err != nil {

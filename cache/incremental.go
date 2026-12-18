@@ -98,9 +98,26 @@ func (s *Store) IncrementalSync(ctx context.Context, fs vfs.FS, root string, pro
 		}
 		// 云端没有的缓存条目：删除（级联删除子树 + 墓碑防校验写回）。
 		// 注意下潜前先应用删除，防止把已删目录当作"未变"跳过。
+		// 最终一致性防护：123 盘的 PROPFIND 有 ~2s 残留窗口与限流静默
+		// 截断（单次 List 可能漏掉新目录）——删除前重新 List 二次确认，
+		// 两次都看不到才删（与 verifyDirOnce 的双重确认同一思想）。
 		for _, c := range cached {
 			if _, ok := cloudSet[c.Path]; !ok {
-				// 目录级联删子树，Removed 按实际行数计
+				if c.IsDir {
+					recheck, err := fs.List(ctx, dir)
+					if err == nil {
+						found := false
+						for _, e := range recheck {
+							if e.Path == c.Path {
+								found = true
+								break
+							}
+						}
+						if found {
+							continue // 二次可见：首次 List 是残留/截断，不删
+						}
+					}
+				}
 				n0, _ := s.Count(ctx)
 				if err := s.Delete(ctx, c.Path); err != nil {
 					return err

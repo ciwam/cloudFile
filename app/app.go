@@ -113,6 +113,7 @@ type App struct {
 	// MCP 服务端（扩展 → AI）
 	mcpSrv           *mcp.Server
 	showMCPSet       bool   // 设置对话框开关
+	pendingReconnect bool   // 重连待执行：索引停止后由 idxJobDone 接力
 	mcpPortText      string // 端口输入框草稿
 	startDirText     string // 本地启动目录输入框草稿
 	previewMBText    string // 文本预览上限输入框草稿（MB）
@@ -629,16 +630,25 @@ func (a *App) startupCloudSync() {
 // mtime 未变的子树整支跳过。失败回退全量（同 startIndexJob 链路，进度
 // 照常展示）。完成后刷新当前云端目录视图。
 func (a *App) startIncrJob() {
-	if a.idxRunning {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := false
+	// 检查与置位同帧原子（与 startIndexJob 一致）。
+	a.win.Update(func() {
+		if a.idxRunning {
+			return
+		}
+		a.idxRunning = true
+		a.idxCancel = cancel
+		a.idxNeedStop = false
+		a.idxErr = ""
+		a.idxTotal = 0
+		a.idxDone = 0
+		started = true
+	})
+	if !started {
+		cancel()
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a.idxRunning = true
-	a.idxCancel = cancel
-	a.idxNeedStop = false
-	a.idxErr = ""
-	a.idxTotal = 0
-	a.idxDone = 0
 	a.Safego("startIncrJob", func() {
 		defer cancel()
 		lastPosted := -1
@@ -760,6 +770,14 @@ func (a *App) idxJobDone(err error) {
 	a.idxRunning = false
 	a.idxCancel = nil
 	a.idxNeedStop = false
+	// 索引停止后有待执行的重连：接力完成（重连时索引必须已停，见
+	// applyReconnect 的说明）。
+	if a.pendingReconnect {
+		a.pendingReconnect = false
+		logf("[重连] 索引已停止，继续执行重连")
+		go a.applyReconnect()
+		return
+	}
 	if err != nil {
 		if ctxErr := context.Canceled; err == ctxErr || strings.Contains(err.Error(), "context canceled") {
 			a.idxNotice = "已停止"

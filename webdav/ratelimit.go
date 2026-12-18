@@ -14,8 +14,10 @@ import (
 var ReqInterval = 100 * time.Millisecond
 
 // rateLimiter 串行发放请求许可：相邻两次许可间隔不小于 ReqInterval。
-// 所有 PROPFIND/MKCOL/PUT/GET 经 doOnceWith 过闸；限速发生在请求发出前，
-// 各路并发 goroutine 在此排队，总吞吐被钉在 1/ReqInterval。
+// 目录元数据类小请求（PROPFIND/MKCOL/Rename 的 MOVE）经 doOnceWith 过闸；
+// 大文件 PUT/GET 刻意绕过（传输入吞吐优先，429 由队列层退避兜底）。
+// 限速发生在请求发出前，各路并发 goroutine 在此排队，元数据吞吐被钉在
+// 1/ReqInterval。
 type rateLimiter struct {
 	mu   sync.Mutex
 	next time.Time // 下一次许可的最早时刻
