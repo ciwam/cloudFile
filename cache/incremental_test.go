@@ -506,3 +506,45 @@ func TestIncrementalAfterInterrupt(t *testing.T) {
 	}
 	assertPaths(t, dumpCache(t, s), append(pathsOf(all), "a/new-after-crash.txt"))
 }
+
+// TestIncrementalInterruptedNeedsFull 增量校验（写入逐条即时提交）中断后，
+// 缓存处于部分状态：IndexInterruptedMode 应报告 "incr"，启动流程据此走
+// 全量重建而非增量修补（增量修补会被已更新的目录 mtime 跳过缺失子树）。
+func TestIncrementalInterruptedNeedsFull(t *testing.T) {
+	f := newFakeFS()
+	t0 := time.Unix(1000, 0)
+	seedTree(f, t0)
+	s := openT(t)
+	ctx := context.Background()
+
+	// 上次全量成功
+	var all []vfs.Info
+	f.Walk(ctx, ".", func(i vfs.Info) error { all = append(all, i); return nil })
+	s.SyncAll(ctx, all, nil)
+	s.FinishIndexing(ctx)
+
+	// 本次增量校验开始后中断：StartIndexing(incr) 后 FinishIndexing 未调
+	if err := s.StartIndexing(ctx, "incr"); err != nil {
+		t.Fatal(err)
+	}
+	if mode := s.IndexInterruptedMode(ctx); mode != "incr" {
+		t.Fatalf("中断模式应为 incr, got %q", mode)
+	}
+
+	// 全量中断的对照：mode=full
+	if err := s.StartIndexing(ctx, "full"); err != nil {
+		t.Fatal(err)
+	}
+	if mode := s.IndexInterruptedMode(ctx); mode != "full" {
+		t.Fatalf("中断模式应为 full, got %q", mode)
+	}
+
+	// 旧库无 mode 记录：保守按 full
+	if err := s.setMeta(ctx, "indexing", "1"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM meta WHERE key='indexing_mode'`)
+	if mode := s.IndexInterruptedMode(ctx); mode != "full" {
+		t.Fatalf("旧库无 mode 应保守按 full, got %q", mode)
+	}
+}
