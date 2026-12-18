@@ -255,12 +255,16 @@ func (q *Queue) EnqueueUploadBatch(local, remote string, size int64, conflict vf
 
 	q.Safego("upload-run", func() {
 		slots := q.acquire("upload")
+		// runUpload panic 时也要释放许可并触发批次回调（Safego 只 recover
+		// 不继续执行本闭包——泄漏的许可会把队列并发最终降为 0）
+		defer func() {
+			<-slots
+			if batch > 0 {
+				q.checkBatch(batch)
+			}
+		}()
 		slots <- struct{}{} // 拿许可：超出并发的任务在此排队
 		q.runUpload(t, conflict)
-		<-slots
-		if batch > 0 {
-			q.checkBatch(batch)
-		}
 	})
 	q.notify()
 	return t
@@ -285,12 +289,12 @@ func (q *Queue) EnqueueFailed(name string, batch int, err error) *Task {
 // SetBatchCompletion 注册批次完成回调（failed=失败数）。
 func (q *Queue) SetBatchCompletion(batch int, fn func(failed int)) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.batchDone == nil {
 		q.batchDone = map[int]func(failed int){}
 	}
 	q.batchDone[batch] = fn
 	// 批次可能已经全部结束
+	var done func()
 	if seen := q.batchSeen[batch]; seen > 0 {
 		failed := 0
 		finished := 0
@@ -307,8 +311,14 @@ func (q *Queue) SetBatchCompletion(batch int, fn func(failed int)) {
 		}
 		if finished == seen {
 			delete(q.batchDone, batch)
-			fn(failed)
+			failedCopy := failed
+			done = func() { fn(failedCopy) }
 		}
+	}
+	q.mu.Unlock()
+	// 锁外调回调：fn 可能回调 Queue 的加锁方法（与 checkBatch 一致）
+	if done != nil {
+		done()
 	}
 }
 
@@ -550,7 +560,7 @@ func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
 	}
 	// 续传前提：云端文件还是当初要下的那个（ETag 与入队时一致）。
 	// 快照来自入队时的目录列表；没有 ETag（后端不提供）不续传——安全优先。
-	rc, err := q.openResume(ctx, t, have)
+	rc, resumedOK, err := q.openResume(ctx, t, have)
 	if err != nil {
 		return 0, err
 	}
@@ -558,7 +568,7 @@ func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(t.Local), 0o755); err != nil {
 		return 0, err
 	}
-	resumed := have > 0
+	resumed := resumedOK
 	if resumed {
 		logf("[队列] 续传 #%d %s 从 %d/%d 字节", t.ID, t.Remote, have, t.Size)
 	}
@@ -608,35 +618,72 @@ func (q *Queue) downloadOnce(ctx context.Context, t *Task) (int64, error) {
 
 // openResume 打开下载流：have>0 且后端支持 Range 时从偏移续传，否则
 // 整文件下载。云端文件已变（ETag 与入队时不符）删旧 part 从头下。
-func (q *Queue) openResume(ctx context.Context, t *Task, have int64) (io.ReadCloser, error) {
+// openResume 返回下载 reader；resumedOK 为 false 表示已决定从头下载
+// （调用方应以覆盖模式写 part）。
+func (q *Queue) openResume(ctx context.Context, t *Task, have int64) (rc io.ReadCloser, resumedOK bool, err error) {
 	if have <= 0 {
-		return q.fs.Open(ctx, t.Remote)
+		f, oerr := q.fs.Open(ctx, t.Remote)
+		if oerr != nil {
+			return nil, false, oerr
+		}
+		return f, false, nil
 	}
 	// 下载期间文件被其他端修改的不能续传（拼接出来是错的）。入队快照
-	// 带 ETag 时与云端现值比对；没有 ETag（后端不提供）不冒进——从头下。
+	// 带 ETag 时与云端现值比对；云端/快照任一侧没有 ETag（无法确认是
+	// 否还是原文件）不冒进——从头下，安全优先。
 	if t.ETag != "" {
 		st, err := q.fs.Stat(ctx, t.Remote)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if st.ETag != "" && st.ETag != t.ETag {
 			logf("[队列] #%d 云端文件已变（ETag 不符），从头下载", t.ID)
 			_ = os.Remove(t.Local + ".part")
-			return q.fs.Open(ctx, t.Remote)
+			f, oerr := q.fs.Open(ctx, t.Remote)
+			if oerr != nil {
+				return nil, false, oerr
+			}
+			return f, false, nil
 		}
+		if st.ETag == "" {
+			logf("[队列] #%d 云端未返回 ETag，无法确认文件未变，从头下载", t.ID)
+			_ = os.Remove(t.Local + ".part")
+			f, oerr := q.fs.Open(ctx, t.Remote)
+			if oerr != nil {
+				return nil, false, oerr
+			}
+			return f, false, nil
+		}
+	} else {
+		// 快照没有 ETag：无法校验，续传可能拼出损坏数据
+		logf("[队列] #%d 快照无 ETag 无法校验一致性，从头下载", t.ID)
+		_ = os.Remove(t.Local + ".part")
+		f, oerr := q.fs.Open(ctx, t.Remote)
+		if oerr != nil {
+			return nil, false, oerr
+		}
+		return f, false, nil
 	}
 	rr, ok := q.fs.(vfs.RangeReader)
 	if !ok {
-		return q.fs.Open(ctx, t.Remote)
+		f, oerr := q.fs.Open(ctx, t.Remote)
+		if oerr != nil {
+			return nil, false, oerr
+		}
+		return f, false, nil
 	}
-	rc, err := rr.OpenRange(ctx, t.Remote, have)
-	if err != nil {
+	rrc, rerr := rr.OpenRange(ctx, t.Remote, have)
+	if rerr != nil {
 		// Range 不可用：退回整文件，旧 part 作废
-		logf("[队列] #%d 续传不可用（%v），从头下载", t.ID, err)
+		logf("[队列] #%d 续传不可用（%v），从头下载", t.ID, rerr)
 		_ = os.Remove(t.Local + ".part")
-		return q.fs.Open(ctx, t.Remote)
+		f, oerr := q.fs.Open(ctx, t.Remote)
+		if oerr != nil {
+			return nil, false, oerr
+		}
+		return f, false, nil
 	}
-	return rc, nil
+	return rrc, true, nil
 }
 
 // uniqueLocalPath 生成 name(1).ext、name(2).ext……第一个不存在的本地路径。
@@ -661,7 +708,7 @@ func (q *Queue) fail(id int, err error) {
 }
 
 // stallTimeout 传输停滞看门狗：Done 字节持续这么久无增长视为连接停滞
-//（不断开也不出数据），任务置失败。慢但活跃的传输不受影响（只要在
+// （不断开也不出数据），任务置失败。慢但活跃的传输不受影响（只要在
 // 动就重置计时）。设 90s：CDN 偶发慢速段 + 校验间隙不误伤。
 var (
 	stallTimeout = 90 * time.Second
