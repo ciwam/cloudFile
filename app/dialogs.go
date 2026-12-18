@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wangs/cloudFile/config"
+
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/wangs/cloudFile/app/icons"
@@ -379,6 +381,9 @@ func (a *App) openReconnect() {
 		return
 	}
 	a.reconnectServer, a.reconnectUser = c.Server, c.Username
+	if a.reconnectServer == "" {
+		a.reconnectServer = config.DefaultServer // 首次配置预填默认地址
+	}
 	a.reconPwd, a.reconnectName = c.Password, c.Name
 	// 设置页与重连弹窗都是 Modal：同时开会让设置页盖住重连弹窗（用户
 	// 看不到），先关设置页

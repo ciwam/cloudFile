@@ -5,7 +5,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -54,13 +53,17 @@ func main() {
 		alertFatal("凭据初始化失败", err.Error())
 		os.Exit(1)
 	}
+	needSetup := false
 	if c.Username == "" || c.Password == "" {
 		loadEnv(".env.local")
 		envUser := os.Getenv("WEBDAV_123_USERNAME")
 		envPwd := os.Getenv("WEBDAV_123_PASSWORD")
 		if envUser == "" || envPwd == "" {
-			fmt.Fprintln(os.Stderr, "缺少凭据：请配置 .env.local（WEBDAV_123_URL/USERNAME/PASSWORD，可选 WEBDAV_NAME）后重启，应用会导入")
-			os.Exit(1)
+			// 全新机器（Windows 常见）：无凭据也不退出——启动应用并自动
+			// 打开重连/配置弹窗，用户在界面里填账号（原来直接退出，打包
+			// 版用户只看到图标弹一下就消失，无从知道原因）
+			needSetup = true
+			fmt.Fprintln(os.Stderr, "缺少凭据：应用将启动并打开配置窗口，请填写网盘账号")
 		}
 		c = credentials.Creds{
 			Server:   os.Getenv("WEBDAV_123_URL"),
@@ -84,7 +87,7 @@ func main() {
 	}
 
 	fs := webdav.New(webdav.Config{BaseURL: c.Server, Username: c.Username, Password: c.Password})
-	if err := app.Run(fs, store, creds, c.Name); err != nil {
+	if err := app.Run(fs, store, creds, c.Name, needSetup); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -109,14 +112,6 @@ func cachePath() string {
 	return filepath.Join(p, "index.db")
 }
 
-// alertFatal 主窗口未起时的致命错误提示（osascript，图形界面兜底——
-// 打包版用户看不到 stderr）。
-func alertFatal(title, msg string) {
-	fmt.Fprintf(os.Stderr, "%s: %s\n", title, msg)
-	script := fmt.Sprintf(`display dialog %q with title %q buttons {"好"} default button "好" with icon stop`, msg, title)
-	_ = exec.Command("osascript", "-e", script).Run()
-}
-
 // recoverCredentials 凭据解密/读取失败的恢复流程：弹窗说明原因，用户
 // 可选重置（删除缓存库与系统密钥，回到首次启动状态，重新导入凭据）。
 // 返回 true 表示已重置、调用方可重试初始化；false 表示用户放弃。
@@ -126,17 +121,9 @@ func recoverCredentials(cause error) bool {
 			"常见原因：系统钥匙串中的密钥被删除或访问被拒绝。\n\n"+
 			"「重置」将删除本地缓存数据库与旧密钥（云端文件不受影响），"+
 			"应用回到首次启动状态，你需要重新配置网盘账号。", cause)
-	// icon caution 而非 warning：部分 macOS 版本 icon warning 常量缺资源，
-	// AppleScript 报 -192"资源没有找到"，弹窗静默失败（双击启动即表现为闪退）
-	script := fmt.Sprintf(`display dialog %q with title "凭据无法读取" buttons {"退出", "重置"} default button "重置" with icon caution`,
-		msg)
-	out, err := exec.Command("osascript", "-e", script).Output()
-	if err != nil {
-		// 弹窗失败（无图形环境）：退回 stderr 提示
+	out := alertChoice("凭据无法读取", msg, "退出", "重置")
+	if out != "重置" {
 		fmt.Fprintln(os.Stderr, "凭据读取失败（可删除缓存库重置）:", cause, "\n路径:", cachePath())
-		return false
-	}
-	if !strings.Contains(string(out), "重置") {
 		return false
 	}
 	// 删缓存库 + 系统密钥（文件模式连 key.bin 一起）

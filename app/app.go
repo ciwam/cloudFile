@@ -155,7 +155,7 @@ func New(fs vfs.FS, store *cache.Store) *App {
 	return a
 }
 
-func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName string) error {
+func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName string, needSetup bool) error {
 	a := New(fs, store)
 	a.creds = creds
 	a.cloudName = strings.TrimSpace(cloudName)
@@ -239,6 +239,10 @@ func Run(fs vfs.FS, store *cache.Store, creds *credentials.Store, cloudName stri
 		a.refreshPane(a.cloud)
 		a.startupCloudSync()
 		a.setupAppMenu()
+		// 首次使用（无凭据）：自动打开配置弹窗
+		if needSetup {
+			a.openReconnect()
+		}
 	})
 	// 传输中退出确认：拦下第一次退出请求，弹确认框（confirmQuit），用户
 	// 确认"仍要退出"后置 quitConfirmed 再调 Quit——Quit 内部会再触发
