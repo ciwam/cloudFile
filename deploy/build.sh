@@ -80,6 +80,11 @@ clean_go_cache() {
 clean_packaging() {
   echo "==> 清理打包产物（保留成品到 ${KEEP_DIR}/）"
   mkdir -p "$KEEP_DIR"
+  # 先清掉上次打包的签名更新档与 zip（版本号每次都变，残留会混进
+  # release 上传清单）；dmg 保留（人工下载用）
+  find "$KEEP_DIR" \( -name "cloudfile-*.tar.gz" -o -name "update-*.json" \
+    -o -name "SHA256SUMS" -o -name "install.sh" -o -name "install.ps1" \
+    -o -name "cloudFile-windows-amd64.zip" \) -maxdepth 1 -delete 2>/dev/null || true
   # 签名更新档：update-<platform>.json 清单 + cloudfile-<版本>-<平台>.tar.gz
   # 更新档 + SHA256SUMS。release 发布与应用内检查更新用，先于 rm -rf 抢救
   find "$BUILD_DIR" \( -name "update-*.json" -o -name "cloudfile-*.tar.gz" -o -name "SHA256SUMS" -o -name "install.sh" -o -name "install.ps1" \) \
@@ -195,12 +200,12 @@ PYEOF
   echo "  Release id=$rel_id"
 
   echo "==> 上传产物"
-  for f in "$KEEP_DIR"/*; do
+  # 只传应用内检查更新需要的：签名更新档（tar.gz）+ 更新清单 + 校验和。
+  # dmg/zip/install.sh 是人工下载用的本地成品，不进 Release。
+  for f in "$KEEP_DIR"/cloudfile-*.tar.gz "$KEEP_DIR"/update-*.json "$KEEP_DIR"/SHA256SUMS; do
     [[ -f "$f" ]] || continue
     local name size
     name=$(basename "$f")
-    size=$(stat -f%z "$f")
-    # 大文件上传走 upload_url（assets 直传），小清单一并传
     echo "  上传 $name ($(du -h "$f" | cut -f1))"
     local up_url
     up_url=$(printf '%s' "$created" | python3 -c "import json,sys; print(json.load(sys.stdin)['upload_url'].split('{')[0])")
