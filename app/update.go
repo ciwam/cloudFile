@@ -23,11 +23,16 @@ const updateRepo = "ciwam/cloudFile"
 const releasePage = "https://github.com/" + updateRepo + "/releases/latest"
 
 // updateMirrors 国内下载加速镜像（依次尝试，最后一个官方源兜底）。
-// 镜像只改写 github.com 的下载地址（releases/download/...），路径原样
-// 拼接。顺序按实测可用性排（2026-12）：gh-proxy.com 通、ghfast.top 通、
-// ghproxy.net 当前连不通——排后面只作备用，别让它先耗超时预算。
+// 镜像只改写 github.com 的下载地址（releases/download/... 等），路径原样
+// 拼接。github.akams.cn 是节点导航器（ghproxy-next 项目），本身不代理
+// 下载——它推荐的节点才是真加速站。顺序按实测可用性排（2026-12）：
+// gh.dpik.top / cdn.gh-proxy.com / gh-proxy.com 通，ghfile.geekertao.top
+// 限流，ghfast.top 通但偶尔慢，ghproxy.net 连不通降为备用。
 var updateMirrors = []string{
+	"https://gh.dpik.top/",
+	"https://cdn.gh-proxy.com/",
 	"https://gh-proxy.com/",
+	"https://gh.inkchills.cn/",
 	"https://ghfast.top/",
 	"https://ghproxy.net/",
 	"", // 官方直连兜底
