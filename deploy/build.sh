@@ -95,15 +95,32 @@ clean_packaging() {
   rm -rf "$BUILD_DIR"
 }
 
+# build_version 版本号：打包时刻的年月日时分秒（如 0.1.20261218214215）。
+# 每次打包自动更新，不需要手改 mygo.json；VERSION 环境变量可覆盖。
+build_version() {
+  if [[ -n "${VERSION:-}" ]]; then
+    print -r -- "$VERSION"
+    return
+  fi
+  local base
+  base=$(python3 -c "import json;print(json.load(open('mygo.json'))['version'].split('.')[0] + '.' + json.load(open('mygo.json'))['version'].split('.')[1])")
+  print -r -- "$base.$(date +%Y%m%d%H%M%S)"
+}
+
 do_pack() {
   echo "==> 构建打包开始"
   clean_go_cache
+
+  local version
+  version=$(build_version)
+  echo "==> 版本 $version（打包时刻时间戳）"
 
   echo "==> mygo build（macOS .app/.dmg + Windows exe + 签名更新档）"
   # 打包也用稳定的自签证书：ad-hoc 签名（-sign -）每次构建身份都变，
   # 覆盖安装 /Applications 后 Keychain 的"始终允许"授权失效，用户每次
   # 更新都要重新输密码、重新同意权限申请
   go tool mygo build -skip-notarize -sign "cloudFile Dev" \
+    -version "$version" \
     -platform darwin/arm64,windows/amd64
 
   clean_packaging
@@ -114,7 +131,8 @@ do_pack() {
 # do_release 打包并把全部产物发布成唯一的 GitHub Release（tag v<版本>）：
 # 删旧 Release 与旧 tag（用户要求只保留一个），再建新。
 do_release() {
-  local version="${VERSION:-$(python3 -c "import json;print(json.load(open('mygo.json'))['version'])")}"
+  local version
+  version=$(build_version)
   local tag="v$version"
   echo "==> 发布 $tag 到 github.com/$GH_REPO"
 
@@ -148,7 +166,7 @@ for r in rels:
   echo "==> 创建 Release $tag 并上传产物"
   local notes
   notes=$(python3 - "$version" <<'PYEOF'
-import json, sys, pathlib
+import sys, pathlib
 v = sys.argv[1]
 # CHANGELOG.md 的 "## <version>" 段落做发布说明，没有用默认文案
 notes = f"cloudFile {v}\n\n详见提交历史。"
