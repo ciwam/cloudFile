@@ -598,6 +598,14 @@ func (a *App) startupCloudSync() {
 		}
 		logf("[索引] 上次全量索引中断，缓存仍是上次完整快照，走增量校验修补")
 	}
+	if a.store.IndexInterrupted(ctx) {
+		// 中断恢复必须走增量校验（IncrementalSync 收尾会 FinishIndexing
+		// 清中断标志）：三层校验的 verifyTree 不写索引状态，中断标志会
+		// 永久残留，且三层之外的云端变化不会被索引。
+		logf("[索引] 中断恢复：整树增量校验（覆盖中断标志清理）")
+		a.startIncrJob()
+		return
+	}
 	if a.cfg.VerifyThree() {
 		a.Safego("startupVerifyThree", func() {
 			adds, dels, missing := a.verifyTree(ctx, ".", 3)

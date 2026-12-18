@@ -612,6 +612,9 @@ func (f *FS) walkShallow(ctx context.Context, root string, fn func(vfs.Info) err
 			case errCh <- fmt.Errorf("walk %q: %w", path, err):
 			default:
 			}
+			// 首个错误即取消整个遍历（旧串行版的 fail-fast 语义）：凭据
+			// 失效/持续 4xx 时不再对剩余几万目录空转
+			cancel()
 			return
 		}
 		for _, it := range list {
