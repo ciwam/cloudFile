@@ -374,6 +374,8 @@ func (a *App) startDownload() {
 				return
 			}
 			a.upd.downloaded = pkg
+			// 弹"现在安装/稍后"确认（Modal 在设置弹窗上层，看得见）
+			a.confirmUpdateInstall = true
 			logf("[更新] 下载完成 %s（%.1f MB）", pkg, float64(fileSize(pkg))/(1<<20))
 		})
 	})

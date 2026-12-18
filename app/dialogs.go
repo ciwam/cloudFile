@@ -45,25 +45,6 @@ func (a *App) dialogs(c *ui.Context) {
 		}
 		a.dialogActions(c, "创建", a.createDir, func() { a.newDir = false })
 	})
-	// 更新包下载完成：现在安装（退出并覆盖）还是稍后手动点
-	ui.Modal(c, &a.confirmUpdateInstall, func() {
-		t := c.Theme()
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(0, 0, 10, 0).Children(func() {
-			ui.Icon(c, icons.Cloud).Size(18, 18).TextColor(t.Accent)
-			ui.Textf(c, "新版本 %s 已下载", a.upd.newVer).Bold().FontSize(15).Grow(1)
-		})
-		ui.Text(c, "是否立即安装？应用将退出并完成覆盖，然后自动重新打开。").
-			TextColor(t.TextMuted).Wrap()
-		ui.Row(c).Gap(8).Justify(ui.End).Padding(10, 0, 0, 0).Children(func() {
-			if ui.Button(c, "稍后再说").Clicked() {
-				a.confirmUpdateInstall = false
-			}
-			if ui.PrimaryButton(c, "现在安装").Clicked() {
-				a.confirmUpdateInstall = false
-				a.installDownloaded()
-			}
-		})
-	})
 	// 重命名（本地/云端共用；标题避开按钮文字，headless 测试按文本点击才不歧义）
 	ui.Modal(c, &a.renameMode, func() {
 		a.dialogTitle(c, "重命名项目")
@@ -368,6 +349,27 @@ func (a *App) dialogs(c *ui.Context) {
 					})
 				})
 			})
+		})
+	})
+	// 更新包下载完成：现在安装（退出并覆盖）还是稍后手动点。注册在设置
+	// 弹窗之后——overlay 后构建的在上层，否则会被设置弹窗挡住看不见
+	//（"点安装更新没反应"的根因）
+	ui.Modal(c, &a.confirmUpdateInstall, func() {
+		t := c.Theme()
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(0, 0, 10, 0).Children(func() {
+			ui.Icon(c, icons.Cloud).Size(18, 18).TextColor(t.Accent)
+			ui.Textf(c, "新版本 %s 已下载", a.upd.newVer).Bold().FontSize(15).Grow(1)
+		})
+		ui.Text(c, "是否立即安装？应用将退出并完成覆盖，然后自动重新打开。").
+			TextColor(t.TextMuted).Wrap()
+		ui.Row(c).Gap(8).Justify(ui.End).Padding(10, 0, 0, 0).Children(func() {
+			if ui.Button(c, "稍后再说").Clicked() {
+				a.confirmUpdateInstall = false
+			}
+			if ui.PrimaryButton(c, "现在安装").Clicked() {
+				a.confirmUpdateInstall = false
+				a.installDownloaded()
+			}
 		})
 	})
 }
