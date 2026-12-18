@@ -10,8 +10,8 @@ import (
 	"unsafe"
 )
 
-// trashWindows 把文件移入回收站（FOF_ALLOWUNDO 即回收站语义而非永久
-// 删除，符合项目约定"删除本地副本必须走废纸篓"）。
+// trash 把文件移入回收站（FOF_ALLOWUNDO 即回收站语义而非永久删除，符合
+// 项目约定"删除本地副本必须走废纸篓"）。
 func trash(path string) error {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -20,11 +20,13 @@ func trash(path string) error {
 	if _, err := os.Stat(abs); err != nil {
 		return err
 	}
-	// pFrom 双 NUL 结尾（目录递归删除也接受；多路径以 NUL 分隔）
-	pFrom, err := syscall.UTF16FromString(abs + "\x00")
+	// pFrom 双 NUL 结尾。syscall.UTF16FromString 自带一个终止 NUL 且拒绝
+	// 含 NUL 的输入（EINVAL），所以先转换再手动追加第二个 NUL。
+	pFrom, err := syscall.UTF16FromString(abs)
 	if err != nil {
 		return err
 	}
+	pFrom = append(pFrom, 0)
 
 	const (
 		foDelete     = 3

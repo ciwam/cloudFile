@@ -5,6 +5,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -645,6 +646,15 @@ func (a *App) startIncrJob() {
 			a.idxDone = res.Added
 			a.idxTotal = res.Added
 			if err != nil {
+				// 用户点"停止"（context canceled）：尊重停止，不回退全量——
+				// 否则用户为跳过慢校验按停止，反而触发 38 分钟全量遍历
+				if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "context canceled") {
+					a.idxRunning = false
+					a.idxCancel = nil
+					a.idxNotice = "已停止"
+					logf("[索引] 增量校验已停止")
+					return
+				}
 				// 增量失败（网络/限流）：回退全量重建（非 verifyOnly——
 				// 成功后要清中断标志并写 indexed_at，否则状态机不闭合）
 				logf("[索引] 增量校验失败，回退全量: %v", err)
