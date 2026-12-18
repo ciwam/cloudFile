@@ -196,7 +196,7 @@ func TestCountAndMeta(t *testing.T) {
 	if !s.LastIndexed(ctx).IsZero() {
 		t.Fatal("未索引过 LastIndexed 应为零值")
 	}
-	if err := s.StartIndexing(ctx); err != nil {
+	if err := s.StartIndexing(ctx, "full"); err != nil {
 		t.Fatal(err)
 	}
 	if !s.IndexInterrupted(ctx) {

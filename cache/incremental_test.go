@@ -475,7 +475,7 @@ func TestIncrementalAfterInterrupt(t *testing.T) {
 	}
 
 	// 中断：某次索引开始后程序退出（只留下 indexing=1）
-	if err := s.StartIndexing(ctx); err != nil {
+	if err := s.StartIndexing(ctx, "full"); err != nil {
 		t.Fatal(err)
 	}
 	if !s.IndexInterrupted(ctx) {

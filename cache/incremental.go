@@ -39,7 +39,7 @@ type IncrResult struct {
 //	    else: walk(d)
 func (s *Store) IncrementalSync(ctx context.Context, fs vfs.FS, root string, progress func(done int)) (IncrResult, error) {
 	res := IncrResult{}
-	if err := s.StartIndexing(ctx); err != nil {
+	if err := s.StartIndexing(ctx, "incr"); err != nil {
 		return res, err
 	}
 	defer func() {

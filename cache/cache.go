@@ -361,9 +361,28 @@ func (s *Store) getMeta(ctx context.Context, key string) (string, error) {
 	return v, err
 }
 
-// StartIndexing 标记索引开始；程序意外退出后标志残留，下次启动据此重索引。
-func (s *Store) StartIndexing(ctx context.Context) error {
-	return s.setMeta(ctx, "indexing", "1")
+// StartIndexing 标记索引开始（mode: "full"/"incr"）；程序意外退出后标志
+// 残留，下次启动据此重索引——且区分中断的是哪种：全量的 SyncAll 单事务
+// 中断即未提交，entries 仍是上次完整快照，可增量修补；增量的写入是逐条
+// 即时提交的，中断后缓存处于部分状态（半写层 + 已更新的目录 mtime 可能
+// 让重跑增量跳过缺失子树），必须全量重建。
+func (s *Store) StartIndexing(ctx context.Context, mode string) error {
+	if mode != "full" && mode != "incr" {
+		mode = "full"
+	}
+	if err := s.setMeta(ctx, "indexing", "1"); err != nil {
+		return err
+	}
+	return s.setMeta(ctx, "indexing_mode", mode)
+}
+
+// IndexInterruptedMode 中断的索引是全量还是增量；未中断返回空。
+func (s *Store) IndexInterruptedMode(ctx context.Context) string {
+	v, err := s.getMeta(ctx, "indexing_mode")
+	if err != nil || (v != "full" && v != "incr") {
+		return "full" // 旧库无 mode 记录：保守按全量中断处理
+	}
+	return v
 }
 
 // FinishIndexing 清除进行中标志并记录完成时间与条目数。

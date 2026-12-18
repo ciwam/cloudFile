@@ -493,9 +493,13 @@ func (f *FS) Walk(ctx context.Context, root string, fn func(vfs.Info) error) err
 		// 空结果可信度校验：Depth:1 列根有内容而 infinity 返回空，说明
 		// 服务端对超大树悄悄回了空 207（实测 123 盘大树扫描扛不住时的
 		// 行为），静默采信会把整棵树当空删光缓存——回退逐层。
-		if probe, perr := f.List(ctx, root); perr == nil && len(probe) > 0 {
+		// probe 失败（perr != nil）：无法区分"真空树"与"校验请求恰好
+		// 失败"，同样不能采信空结果——回退逐层（空树逐层也快）。
+		probe, perr := f.List(ctx, root)
+		if perr != nil || len(probe) > 0 {
 			return f.walkShallow(ctx, root, fn)
 		}
+		// probe 成功且为空：云端确实是空树，返回 0 条目
 	}
 	if err == nil && len(items) > 0 {
 		// 非空但可能不完整：限流也会让 infinity 响应**部分截断**（实测

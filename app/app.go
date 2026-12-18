@@ -586,8 +586,16 @@ func (a *App) startupCloudSync() {
 		a.startIndexJob(false)
 		return
 	}
+	// 中断态区分：全量中断（SyncAll 单事务未提交，entries 仍是上次完整
+	// 快照）可增量修补；增量中断（写入逐条即时提交，缓存部分状态 +
+	// 已更新的目录 mtime 可能让重跑增量跳过缺失子树）必须全量。
 	if a.store.IndexInterrupted(ctx) {
-		logf("[索引] 上次索引中断，缓存仍是上次完整快照，走增量校验修补")
+		if mode := a.store.IndexInterruptedMode(ctx); mode != "full" {
+			logf("[索引] 上次增量校验中断，缓存状态不可信，走全量重建")
+			a.startIndexJob(false)
+			return
+		}
+		logf("[索引] 上次全量索引中断，缓存仍是上次完整快照，走增量校验修补")
 	}
 	if a.cfg.VerifyThree() {
 		a.Safego("startupVerifyThree", func() {
@@ -637,11 +645,12 @@ func (a *App) startIncrJob() {
 			a.idxDone = res.Added
 			a.idxTotal = res.Added
 			if err != nil {
-				// 增量失败（网络/限流）：回退全量，同一 goroutine 继续跑
+				// 增量失败（网络/限流）：回退全量重建（非 verifyOnly——
+				// 成功后要清中断标志并写 indexed_at，否则状态机不闭合）
 				logf("[索引] 增量校验失败，回退全量: %v", err)
 				a.idxRunning = false
 				a.idxCancel = nil
-				go a.startIndexJob(true)
+				go a.startIndexJob(false)
 				return
 			}
 			a.idxNotice = fmt.Sprintf("增量校验完成：扫描 %d 个目录（跳过 %d 个未变化的），更新 %d 项、移除 %d 项，共 %d 项",
@@ -662,20 +671,24 @@ func (a *App) startIncrJob() {
 // startIndexJob 后台全量索引（整树一次拉取 + 单事务差量同步）。
 // rebuild=true 为用户手动重建或整树校验（不设"进行中"中断标志之外的差别：
 // 两者都走 SyncAll 差量，旧条目由快照决定去留）。完成后刷新当前云端目录视图。
+// 可从任意 goroutine 调用（prologue 的状态写入走 win.Update 到主线程）；
+// 现有调用点都在主线程（同步执行 win.Update 即当前帧生效）。
 func (a *App) startIndexJob(verifyOnly bool) {
 	if a.idxRunning {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a.idxRunning = true
-	a.idxCancel = cancel
-	a.idxNeedStop = false
-	a.idxErr = ""
-	a.idxTotal = 0
-	if !verifyOnly {
-		a.idxDone = 0
-		_ = a.store.StartIndexing(ctx)
-	}
+	a.win.Update(func() {
+		a.idxRunning = true
+		a.idxCancel = cancel
+		a.idxNeedStop = false
+		a.idxErr = ""
+		a.idxTotal = 0
+		if !verifyOnly {
+			a.idxDone = 0
+		}
+		_ = a.store.StartIndexing(context.Background(), "full")
+	})
 	a.Safego("startIndexJob", func() {
 		defer cancel()
 		// 进度节流：十万级条目逐条 win.Update 会把主线程消息队列灌满，
