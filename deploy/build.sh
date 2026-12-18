@@ -80,11 +80,12 @@ clean_go_cache() {
 clean_packaging() {
   echo "==> 清理打包产物（保留成品到 ${KEEP_DIR}/）"
   mkdir -p "$KEEP_DIR"
-  # 先清掉上次打包的签名更新档与 zip（版本号每次都变，残留会混进
-  # release 上传清单）；dmg 保留（人工下载用）
-  find "$KEEP_DIR" \( -name "cloudfile-*.tar.gz" -o -name "update-*.json" \
-    -o -name "SHA256SUMS" -o -name "install.sh" -o -name "install.ps1" \
-    -o -name "cloudFile-windows-amd64.zip" \) -maxdepth 1 -delete 2>/dev/null || true
+  # 先清掉上次打包的全部成品（版本号每次都变，任何残留都会混进 release
+  # 上传清单——之前旧 dmg 留着就导致 Release 出现两个 dmg）
+  find "$KEEP_DIR" \( -name "cloudfile-*.dmg" -o -name "cloudfile-*.tar.gz" \
+    -o -name "update-*.json" -o -name "SHA256SUMS" -o -name "install.sh" \
+    -o -name "install.ps1" -o -name "cloudFile-windows-amd64.zip" \) \
+    -maxdepth 1 -delete 2>/dev/null || true
   # 签名更新档：update-<platform>.json 清单 + cloudfile-<版本>-<平台>.tar.gz
   # 更新档 + SHA256SUMS。release 发布与应用内检查更新用，先于 rm -rf 抢救
   find "$BUILD_DIR" \( -name "update-*.json" -o -name "cloudfile-*.tar.gz" -o -name "SHA256SUMS" -o -name "install.sh" -o -name "install.ps1" \) \
